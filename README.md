@@ -1,647 +1,207 @@
-# MXC-03: STM32H7 USB Audio Processing System
-※ This file is AI ganerated (maybe I will write it myself later).
+# MXC-03 — STM32H723 + STM32F411 マルチ USB オーディオミキサー & ベース用マルチエフェクター
 
-A professional-grade embedded audio system for the STM32H7 (Nucleo-144) featuring real-time USB audio streaming with asynchronous feedback control, multi-effect processing chain, and intuitive OLED UI.
+**MXC-03** は、STM32H723ZG（Cortex-M7 @ 550 MHz）をメイン DSP／デジタルミキサーとし、外部サブマイコン（STM32F411CE: `USB-I2S_Bridge`）と I2S 連携させることで、**楽器入力（ADC）＋最大 3 系統の独立 USB Audio 入力を単一のマスタークロック上でリアルタイムにミキシング・エフェクト処理できる自作オーディオインターフェース／ミキサー**です。
 
-**Language:** [English](#english) | [日本語](#日本語)
+> 本リポジトリは **メイン機（STM32H723ZG）** のファームウェアです。  
+> サブ USB 入力ブリッジ（STM32F411CE）側の実装は **`USB-I2S_Bridge`** リポジトリにあります。
 
 ---
 
-## English
+## プロジェクトの狙い・技術的ハイライト
 
-### Overview
+一般的な USB オーディオインターフェースは 1 台のホスト機器（PC 等）しか接続できませんが、実運用では **「PC（DAW / 通話）＋スマホ・タブレット（音源再生）＋ゲーム機」＋「ベース等の楽器」を 1 台で同時に鳴らしたい** 場面が多くあります。
 
-MXC-03 is a complete audio processing system built on the STM32H723ZGT6 microcontroller. It implements USB Audio Class (UAC) 2.0 with asynchronous synchronization, allowing bidirectional audio streaming between a host computer and embedded DSP effects chain.
+本プロジェクトでは、以下の組込みオーディオ特有の課題をハードウェア・ソフトウェアの両面から解決しています。
 
-**Key Capabilities:**
-- 48 kHz stereo audio processing (32-bit float internally)
-- USB Audio Class 2.0 with adaptive feedback control
-- Real-time effects processing (Bass Preamp, Auto-Wah, extensible chain)
-- 128×64 OLED display with live parameter visualization
-- Command-based UI with serial communication
-- Lock-free ring buffers for safe DMA/USB interaction
+1. **異種クロックドメインの完全同期（USB 非同期フィードバック制御）**
+   - オーディオ側（SAI4 マスター、PLL3 による正確な 12.288 MHz = 256 × 48 kHz）と USB ホスト側（1 ms SOF）のクロック差を吸収するため、UAC 1.0 **Asynchronous（非同期）モード** と明示的 **Feedback Endpoint (`0x81`, 10.14 固定小数点)** を実装。
+   - 外部クロック入力モードのタイマー（`TIM4`）で SAI4 の LRCLK (48 kHz) エッジ数を 32 SOF (32 ms) ごとに直接計測し、リングバッファ残量の微小トリムを加えてホストへフィードバックすることで、長時間の連続再生でもオーバーラン／アンダーランを防ぎます。
+   - `SET_INTERFACE(1, 1)` での即時プライミングと `DataIn` / `IsoINIncomplete` での全フレーム（偶数・奇数フレーム 100%）再投入により、厳格な **Apple（macOS / iOS）** および **Windows** の両方で初回から安定再生できます。
+2. **2 マイコン間 I2S 接続の位相・ビットずれ防止（独自 LinkSync プロトコル）**
+   - I2S Slave TX（F411）↔ SAI Slave RX（H723）は起動順やクロック投入タイミングによって 1 ビット／1 フレームずれて爆音ノイズになる問題があります。
+   - そこで `H723_READY_OUT` (`PF7`) / `F411_READY_IN` (`PF8`) の 2 線ハンドシェイクと **同期用ダミーパターン `0x96A5`** を導入し、8 ブロック連続で正常受信を確認してからロック確立＋20 ms フェードインで音声を開くことで、起動順を問わず無ノイズで接続できます。
+3. **リアルタイム DSP（C++17 / CMSIS-DSP / ロックフリー設計）**
+   - 48 kHz / 1 ms（48 フレーム）ブロック単位で 32-bit float 内部処理を実行。
+   - USB 受信割り込みと SAI DMA 割り込み間のデータ受け渡しは `std::atomic` ベースの **ロックフリー・リングバッファ** (`AudioRingBuffer`) を使用し、割り込み禁止区間を最小化しています。
+   - 拡張可能な 5 スロット・エフェクトチェーン（抽象基底クラス `Effector`）を設計し、現在は **Bass Preamp（2 バンド・シェルフ EQ）** と **Auto-Wah（エンベロープ追従フィルタ）** を実装しています。
+4. **OLED UI と PC 上のリアルタイムシミュレータ**
+   - 128×64 モノクロ VRAM（1 bpp ページ構成）を描画エンジン (`Display`) で生成し、実機 OLED 実装に先立って UART 経由で PC 上の Python (`Simulation/oled_simulator.py`) にライブ表示・キーボード操作できる開発環境を構築しています。
 
-### Features
-
-✨ **Audio Processing**
-- Asynchronous USB feedback endpoint for host-driven clock rate adaptation
-- SAI (Serial Audio Interface) for I2S communication
-- Dual-channel stereo mixing and coefficient calculation
-- Audio sample conversion (int16/int32 ↔ float32)
-
-🎛️ **Effects Chain**
-- **Bass Preamp**: Low/high-shelf EQ with ±18 dB boost capacity
-- **Auto-Wah**: Envelope-following filter with configurable range (200–5000 Hz)
-- 5-slot effect chain architecture with per-slot bypass control
-- Biquad cascade filters (ARM CMSIS-DSP acceleration)
-
-📊 **User Interface**
-- 128×64 monochrome OLED display (page-addressable 1 bpp)
-- Real-time parameter adjustment and visualization
-- Serial command protocol for host synchronization
-- Multi-mode state machine (Master Volume, Channel Select, Parameter Adjust)
-
-🔬 **Development Features**
-- STM32CubeIDE project with automatic code generation
-- Modular C++17 design with clear separation of concerns
-- Comprehensive Doxygen documentation
-- Python OLED simulator for offline visualization testing
-
-### Technical Stack
-
-| Component | Version | Purpose |
-|-----------|---------|---------|
-| **MCU** | STM32H723ZGT6 | 8 MB Flash, 160 KB SRAM4, 480 MHz dual-core |
-| **HAL** | STM32H7xx_HAL | Hardware abstraction for SAI, USB, UART, DMA |
-| **USB Library** | STM32_USB_Device_Library | USB Device Class (UAC 2.0 modified for async) |
-| **DSP** | ARM CMSIS-DSP v1.14 | Optimized biquad, scaling, statistics |
-| **Language** | C++17 | Core audio/effects; C for HAL/USB middleware |
-| **Compiler** | arm-none-eabi-g++ 12.x | With `-mcpu=cortex-m7`, `-mfpu=fpv5-sp-d16` |
-| **IDE** | STM32CubeIDE 1.17.0 | Project generator, debugger, build system |
-
-### Hardware Requirements
-
-**Nucleo Board:**
-- STM32H7 Nucleo-144 (part no. NUCLEO-H745ZI-Q or compatible)
-- On-board ST-Link v3 for debugging/flashing
-- 3.3V logic levels
-
-**External Components:**
-- USB Type-B connector (device mode) → Host audio streaming
-- SAI I2S codec module (TLV320AIC3104 recommended) with amplified audio outputs
-- 128×64 OLED display (I2C or SPI) for UI visualization
-- Optional: Serial-to-USB adapter for console commands (COM1 debug UART)
-
-**Pinout (Reference):**
-```
-SAI Audio: PD[15:13] + PE[4:2] (I2S frames, data, clock)
-USB Device: PA[11:10] (D+/D−)
-OLED I2C: PB[8:7] (SCL/SDA)
-Debug UART: PB[7:6] (TX/RX to ST-Link)
-```
-
-### Development Environment Setup
-
-1. **Install Tools**
-   ```sh
-   # STM32CubeIDE (includes arm-none-eabi toolchain)
-   # Download: https://www.st.com/en/development-tools/stm32cubeide.html
-   
-   # Python (optional, for OLED simulator)
-   # Requires: Python 3.9+, Pillow, pygame
-   ```
-
-2. **Clone & Import Project**
-   ```sh
-   git clone <repository-url>
-   cd MXC-03
-   
-   # In STM32CubeIDE:
-   File → Open Projects from File System → Select MXC-03 folder
-   ```
-
-3. **Configure Board**
-   - Ensure STM32H723ZGTX board is selected (Device Configuration → Target)
-   - Set debug probe to ST-Link v3 (Run → Debug Configurations)
-   - Verify USB and SAI peripheral clock settings in CubeMX (MXC-03.ioc)
-
-4. **Build**
-   ```sh
-   # Via STM32CubeIDE:
-   Project → Build All (Ctrl+B)
-   
-   # Or command line:
-   cd Debug
-   make clean && make
-   ```
-
-### Flashing & Debugging
-
-**Flash via ST-Link:**
-```sh
-# STM32CubeIDE: Run → Debug (F11 to step, F8 to resume)
-# Or command line:
-arm-none-eabi-gdb Debug/MXC-03.elf \
-  -ex "target extended-remote :3333" \
-  -ex "monitor program Debug/MXC-03.hex" \
-  -ex "quit"
-```
-
-**Serial Console (Optional):**
-```sh
-# Monitor debug output (UART @115200 baud):
-picocom -b 115200 /dev/ttyUSB0
-# or (Windows):
-putty.exe (115200, COM3)
-```
-
-**USB Audio on Host:**
-- Connect Nucleo USB port to host computer
-- Host recognizes as "STM32 USB Audio Device"
-- Audio playback routes through embedded effects chain
-- Capture device records from microphone input
-
-### Project Structure
-
-```
-MXC-03/
-├── Core/
-│   ├── Inc/              # User-authored headers (C++17)
-│   │   ├── audio_system.hpp        # Audio config, buffers, mixer
-│   │   ├── audio_ring_buffer.hpp   # Lock-free ring buffer template
-│   │   ├── effects_chain.hpp       # Effects slot management
-│   │   ├── effector.hpp            # Abstract effect base class
-│   │   ├── auto_wah.hpp            # Envelope-following filter
-│   │   ├── bass_preamp.hpp         # Bass/treble EQ
-│   │   ├── display_engine.hpp      # OLED graphics primitives
-│   │   ├── ui_controller.hpp       # State machine, commands
-│   │   ├── main.h                  # HAL/USB/CubeMX headers
-│   │   └── stm32h7xx_*_conf.h      # Hardware config (generated)
-│   │
-│   ├── Src/              # Implementation (C++/C)
-│   │   ├── main.cpp                  # Event loop, HAL init
-│   │   ├── audio_system.cpp          # Buffer/mixer implementation
-│   │   ├── effects_chain.cpp         # Chain processing logic
-│   │   ├── auto_wah.cpp              # Auto-Wah DSP
-│   │   ├── bass_preamp.cpp           # EQ DSP
-│   │   ├── display_engine.cpp        # OLED rendering
-│   │   ├── ui_controller.cpp         # UI state handling
-│   │   └── stm32h7xx_*.[c|s]         # HAL initialization
-│   │
-│   └── Startup/
-│       └── startup_stm32h723zgtx.s   # ARM assembly startup
-│
-├── Drivers/
-│   ├── CMSIS/                 # Core Cortex-M7 definitions
-│   ├── STM32H7xx_HAL_Driver/  # Hardware abstraction layer
-│   └── BSP/                   # Board support package
-│
-├── Middlewares/
-│   └── ST/STM32_USB_Device_Library/   # USB device class drivers
-│       └── Class/AUDIO/               # UAC 2.0 (user-modified for async)
-│
-├── USB_DEVICE/
-│   ├── App/                   # USB device application hooks
-│   └── Target/                # USB config (VID/PID, descriptors)
-│
-├── Simulation/
-│   └── oled_simulator.py      # Python OLED visualization for testing
-│
-├── Debug/                     # Build output (generated)
-├── MXC-03.ioc                 # STM32CubeIDE device configuration
-├── STM32H723ZGTX_FLASH.ld     # Linker script (flash-based)
-├── STM32H723ZGTX_RAM.ld       # Linker script (RAM-based, testing)
-├── compile_commands.json      # clangd LSP configuration
-└── README.md                  # This file
-```
-
-### Code Organization
-
-**Namespaces & Modules:**
-
-- **`Audio::`** – Audio processing core
-  - `Math` – Mathematical constants (π, sample rate conversions)
-  - `Convert` – Type conversions (int/float bidirectional)
-  - `Config` – Global audio settings (sample rate, buffer sizes)
-  - `Mixer` – Per-block mixing and coefficient calculation
-  
-- **`FX::`** – Effects namespace
-  - `Chain` – Slot management, process(), bypass control
-  - `Auto_Wah` – Envelope follower class
-  - `Bass_Preamp` – EQ class
-
-- **`Display::`** – OLED display graphics
-  - VRAM buffer, pixel/bar drawing, text rendering
-
-- **`UI::`** – User interface state machine
-  - Mode enum, state struct, command dispatch
-
-### Key Technical Decisions
-
-**Asynchronous USB Feedback:**
-- Implements USB 2.0 feedback endpoint (EP IN) at 10.14 fixed-point precision
-- Host issues IN requests on SOF boundary; firmware responds with adaptive sample rate correction
-- Ring-buffer fill level drives ±200 Hz frequency adjustment (adaptive clock tuning)
-- Suppresses redundant feedback packets via FNSOF parity gating to reduce jitter
-
-**Lock-Free Ring Buffers:**
-- Template-based single-producer/consumer design with `std::atomic` memory ordering
-- DMA and USB ISRs operate concurrently without locks (performance-critical)
-- Supports variable sample counts and frame alignment
-
-**Modular Effects Chain:**
-- Abstract `Effector` base class enables easy addition of new effects
-- Each effect slot independently configurable and bypassable
-- 5-slot chain with coefficients pre-computed at parameter changes (not in real-time audio loop)
-
-**OLED Display with Serial Simulator:**
-- Embedded OLED draws directly to UART-connected serial simulator
-- Python `oled_simulator.py` renders received frames for offline UI testing
-
-### Usage Examples
-
-**1. Build & Flash**
-```sh
-# In STM32CubeIDE:
-Project → Build All
-Run → Debug
-# (Resume with F8 when debugger halts at main)
-
-# Verify:
-picocom -b 115200 /dev/ttyUSB0
-# Should see debug output from display/UI modules
-```
-
-**2. Adjust Bass/Treble (Serial Command)**
-```sh
-# Send serial command (assuming COM1 on UART):
-echo "B 50" > /dev/ttyUSB0    # Bass: 50% of max
-echo "T 30" > /dev/ttyUSB0    # Treble: 30% of max
-# Result: OLED updates in real time
-```
-
-**3. Toggle Effect Bypass**
-```sh
-# UI mode: Send 'F' (fx channel) then '1' (slot 1) + '+' (toggle bypass)
-# Effect chain state updates on OLED
-```
-
-**4. Python OLED Simulation**
-```sh
-cd Simulation
-python3 oled_simulator.py /dev/ttyUSB0
-# Opens Pygame window showing live OLED frame stream
-```
-
-### Contributing
-
-We welcome bug reports and feature contributions. Please:
-
-1. **Report Issues:**
-   - Include OS, toolchain version, reproduction steps
-   - Attach debug logs (USB packet dumps if applicable)
-   
-2. **Propose Changes:**
-   - Create a feature branch: `git checkout -b feature/your-feature`
-   - Ensure all code passes `clangd` linting (save-time formatting enabled)
-   - Submit PR with summary of changes and rationale
-
-3. **Code Style:**
-   - Use Doxygen format for public API documentation
-   - Clearly mark auto-generated code (CubeMX) vs. user modifications (USER CODE sections)
-   - Test on physical hardware before submission
-
-### Troubleshooting
-
-| Symptom | Cause | Solution |
-|---------|-------|----------|
-| **USB not recognized** | Missing USB descriptors or VID/PID conflict | Verify `USB_DEVICE/Target/usbd_desc.c` defines unique VID/PID |
-| **Audio crackling** | Buffer underrun or DMA misconfiguration | Check ring-buffer fill level in `d_usbRxAvailableFrames` debug variable |
-| **Effect chain inaudible** | Effect bypassed or volume at 0 | Send serial command to enable channel, adjust master volume |
-| **clangd include errors** | Query driver path delimiter issue (Windows) | Ensure `.vscode/settings.json` uses comma-separated includes |
-| **OLED display blank** | UART not connected or serial baud mismatch | Verify UART @ 115200 baud; check `display_engine.cpp` initialization |
-
-### Performance Metrics
-
-- **CPU Load:** ~40% @ 48 kHz stereo, 5-effect chain active (Cortex-M7 @ 480 MHz)
-- **Audio Latency:** ~10 ms roundtrip (USB + DSP)
-- **Memory:**
-  - Flash: ~250 KB (code + data)
-  - SRAM4: ~80 KB (audio buffers, USB queues)
-- **Jitter:** ±2 samples (verified with USB isochronous timing analysis)
-
-### References
-
-- [STM32H7 Reference Manual](https://www.st.com/resource/en/reference_manual/rm0399-stm32h745-755-757-and-767-advanced-arm-based-32-bit-mcus-stmicroelectronics.pdf)
-- [USB Audio Class 2.0 Spec](https://www.usb.org/sites/default/files/Audio10.pdf)
-- [ARM CMSIS-DSP User Guide](https://arm-software.github.io/CMSIS_5/DSP/html/index.html)
-- [STM32CubeIDE Documentation](https://wiki.st.com/stm32cubeide)
-
-### License
-
-This project is dual-licensed:
-- **Firmware (C++ audio processing & effects):** BSD 3-Clause
-- **STM32 HAL & Middleware:** STMicroelectronics proprietary (see LICENSE files in `Drivers/` and `Middlewares/`)
-- **Auto-generated code (CubeMX):** Licensed per CubeMX settings
-
-See [LICENSE.md](LICENSE.md) for details.
 ---
 
-## 日本語
+## システム全体構成
 
-### 概要
+```mermaid
+flowchart LR
+    subgraph Hosts["USB ホスト機器 (最大 3 系統)"]
+        H1["PC / Mac (Main USB)"]
+        H2["iPhone / iPad / Console (Front USB)"]
+        H3["増設 USB ホスト (Rear USB / 予定)"]
+    end
 
-MXC-03 は、STM32H723ZGT6 マイコンボード上に構築された、エンタープライズグレードのオーディオ処理システムです。USB Audio Class (UAC) 2.0 の非同期機能を実装し、ホストコンピュータと埋め込み DSP エフェクトチェーン間での双方向オーディオストリーミングを可能にします。
+    subgraph Bridges["USB-I2S ブリッジ (STM32F411CE)"]
+        F4_1["USB-I2S_Bridge #1<br/>UAC1.0 Async → I2S Slave TX<br/>TIM3 で LRCLK 計測"]
+        F4_2["USB-I2S_Bridge #2<br/>(増設スロット)"]
+    end
 
-**主な機能：**
-- 48 kHz ステレオ音声処理（内部は 32 ビットフロート）
-- USB Audio Class 2.0 による非同期フィードバック制御
-- リアルタイムエフェクト処理（ベースアンプ、オートワウ、拡張可能なチェーン）
-- 128×64 OLED ディスプレイによるライブパラメータ表示
-- シリアル通信を使用したコマンドベース UI
-- DMA/USB 相互作用のための安全なロックフリーリングバッファ
+    subgraph H723["メイン機: MXC-03 (STM32H723ZG @ 550 MHz)"]
+        USB_M["USB_OTG_HS (FSモード)<br/>UAC1.0 Async + Feedback<br/>TIM4 で LRCLK 計測"]
+        RB["AudioRingBuffer<br/>(Lock-Free, 2048 samples)"]
+        SAI4A["SAI4_A (Master RX, 32bit)<br/>MCLK/FS/SCK マスター生成"]
+        SAI1A["SAI1_A (Slave RX, 16bit ext)<br/>SAI4 外部同期 + LinkSync"]
+        SAI1B["SAI1_B (Slave RX, 16bit ext)<br/>SAI4 外部同期"]
+        DSP["DSP & 6ch デジタルミキサー<br/>32-bit float / 48 kHz / 1ms block<br/>ADC → FX Chain → USB Mix → Master"]
+        SAI4B["SAI4_B (Slave TX, 32bit)<br/>SAI4_A 同期出力"]
+        UI["UI / 入力制御<br/>TIM3 エンコーダ + Button + UART"]
+    end
 
-### 特徴
-
-✨ **オーディオ処理**
-- ホスト駆動クロックレート適応のための非同期 USB フィードバックエンドポイント
-- I2S 通信用の SAI（シリアルオーディオインターフェース）
-- デュアルチャネルステレオミキシングおよび係数計算
-- オーディオサンプル変換（int16/int32 ↔ float32）
-
-🎛️ **エフェクトチェーン**
-- **ベースアンプ**：ロー/ハイシェルフ EQ（±18 dB ブーストキャパシティ）
-- **オートワウ**：設定可能な周波数範囲（200～5000 Hz）のエンベロープフォロイングフィルタ
-- 5 スロットのエフェクトチェーンアーキテクチャ（スロット毎のバイパス制御）
-- バイクアッドカスケードフィルタ（ARM CMSIS-DSP による高速化）
-
-📊 **ユーザーインターフェース**
-- 128×64 モノクロ OLED ディスプレイ（ページアドレッス 1 bpp）
-- リアルタイムパラメータ調整と視覚化
-- ホスト同期用のシリアルコマンドプロトコル
-- マルチモード ステートマシン
-
-🔬 **開発機能**
-- STM32CubeIDE プロジェクト（自動コード生成対応）
-- モジュール化された C++17 設計
-- 包括的な Doxygen ドキュメント
-- Python OLED シミュレータ（オフライン可視化テスト対応）
-
-### 技術スタック
-
-| コンポーネント | バージョン | 用途 |
-|--------------|-----------|------|
-| **MCU** | STM32H723ZGT6 | 8 MB Flash、160 KB SRAM4、480 MHz デュアルコア |
-| **HAL** | STM32H7xx_HAL | SAI、USB、UART、DMA のリソース抽象化 |
-| **USB ライブラリ** | STM32_USB_Device_Library | USB デバイスクラス（非同期用に改変） |
-| **DSP** | ARM CMSIS-DSP v1.14 | バイクアッド、スケーリング、統計関数 |
-| **言語** | C++17 | オーディオ・エフェクト処理；C は HAL/USB |
-| **コンパイラ** | arm-none-eabi-g++ 12.x | `-mcpu=cortex-m7`、`-mfpu=fpv5-sp-d16` オプション |
-| **IDE** | STM32CubeIDE 1.17.0 | プロジェクト生成、デバッガ、ビルドシステム |
-
-### ハードウェア要件
-
-**Nucleo ボード：**
-- STM32H7 Nucleo-144（型番：NUCLEO-H745ZI-Q または互換）
-- 搭載 ST-Link v3（デバッギング・プログラミング）
-- 3.3V ロジックレベル
-
-**外部コンポーネント：**
-- USB Type-B コネクタ（デバイスモード）→ ホスト間のオーディオストリーミング
-- SAI I2S コーデックモジュール（推奨：TLV320AIC3104）、アンプ付きオーディオ出力
-- 128×64 OLED ディスプレイ（I2C または SPI）
-- オプション：コンソールコマンド用シリアル-USB アダプタ（COM1 デバッグ UART）
-
-**ピンアウト（参考）：**
-```
-SAI オーディオ: PD[15:13] + PE[4:2] (I2S フレーム、データ、クロック)
-USB デバイス: PA[11:10] (D+/D−)
-OLED I2C: PB[8:7] (SCL/SDA)
-デバッグ UART: PB[7:6] (TX/RX to ST-Link)
+    ADC["外部 ADC (楽器入力 I1 / I2)"] --> SAI4A
+    H1 <-->|"USB Audio + Feedback"| USB_M
+    USB_M --> RB --> DSP
+    H2 <-->|"USB Audio + Feedback"| F4_1
+    F4_1 -->|"I2S SD + READY GPIO"| SAI1A --> DSP
+    H3 -.->|"USB"| F4_2 -.->|"I2S SD"| SAI1B --> DSP
+    SAI4A --> DSP --> SAI4B --> DAC["外部 DAC / モニター出力 (MN)"]
+    SAI4A -.->|"MCLK / FS(48kHz) / SCK 供給"| F4_1
+    UI <-->|"128x64 VRAM / コマンド (UART)"| SIM["PC OLED Simulator<br/>(Python / Pygame)"]
 ```
 
-### 開発環境のセットアップ
+---
 
-1. **ツールのインストール**
-   ```sh
-   # STM32CubeIDE（arm-none-eabi ツールチェーン含む）
-   # ダウンロード: https://www.st.com/ja/development-tools/stm32cubeide.html
-   
-   # Python（オプション、OLED シミュレータ用）
-   # 必須：Python 3.9+、Pillow、pygame
-   ```
+## ハードウェア・ファームウェア仕様
 
-2. **プロジェクトのクローン & インポート**
-   ```sh
-   git clone <repository-url>
-   cd MXC-03
-   
-   # STM32CubeIDE で：
-   ファイル → ファイルシステムからプロジェクトを開く → MXC-03 フォルダを選択
-   ```
+### マイコン・クロック・メモリ構成
 
-3. **ボード設定**
-   - STM32H723ZGTX ボードが選択されていることを確認（デバイス設定→ターゲット）
-   - デバッグプローブを ST-Link v3 に設定（実行→デバッグ設定）
-   - CubeMX で USB および SAI ペリフェラル設定を確認（MXC-03.ioc）
+| 項目 | 仕様（実コード準拠） |
+|---|---|
+| **MCU** | STM32H723ZGT6（Cortex-M7 シングルコア、FPU `fpv5-sp-d16`） |
+| **ボード** | NUCLEO-H723ZG（Nucleo-144、ST-Link v3 搭載） |
+| **システムクロック** | **550 MHz**（HSE Bypass 8 MHz → PLL1: M=4, N=275, P=1） |
+| **オーディオクロック** | **12.288 MHz**（PLL3: M=5, N=192, P=25 → 256 × 48 kHz） |
+| **USB クロック** | 48 MHz（内蔵 HSI48 → `USB_OTG_HS` 内蔵 FS PHY 使用） |
+| **メモリ** | Flash 1 MB / ITCM 64 KB / DTCM 128 KB / RAM_D1 320 KB / RAM_D2 32 KB / RAM_D3 (`.sram4`) 16 KB |
+| **開発言語・環境** | C++17（アプリ・DSP・UI）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0、GNU Tools for STM32 12.3 |
+| **DSP ライブラリ** | ARM CMSIS-DSP（`arm_biquad_cascade_df1_f32` 等） |
 
-4. **ビルド**
-   ```sh
-   # STM32CubeIDE で：
-   プロジェクト → すべてビルド（Ctrl+B）
-   
-   # またはコマンドラインで：
-   cd Debug
-   make clean && make
-   ```
+### オーディオ・USB 仕様
 
-### フラッシュ & デバッギング
+| 項目 | 仕様 |
+|---|---|
+| **サンプリング周波数** | 48 kHz（1 ブロック = 48 フレーム = 1 ms） |
+| **内部処理フォーマット** | 32-bit 浮動小数点（ステレオ L/R） |
+| **USB Audio 規格** | UAC 1.0 Asynchronous（48 kHz / 16-bit / Stereo、Full-Speed） |
+| **USB Feedback 方式** | 明示的 ISO IN EP (`0x81`, 3 byte, 10.14 固定小数点, `bRefresh = 2` = 4 ms) |
+| **DMA 構成** | SAI4_A / SAI4_B: **BDMA** Ch0/Ch1（Circular、`.sram4` 配置）<br/>SAI1_A / SAI1_B: **DMA1** Stream0/Stream1（Circular） |
+| **エフェクトチェーン** | 最大 5 スロット（`FX::MaxChainCount = 5`）、スロット別バイパス対応<br/>- Slot 0: **BassPreAmp**（Low Shelf 60 Hz / High Shelf 4 kHz、最大 +18 dB、デフォルト ON）<br/>- Slot 1: **AutoWah**（エンベロープ追従 Biquad、150–6000 Hz、デフォルトバイパス） |
+| **ミキサー系統** | `I1` (ADC L) / `I2` (ADC R) / `UM` (Main USB) / `UF` (Front USB) / `UR` (Rear USB) / `MN` (Master)（各 20 ステップ調整） |
 
-**ST-Link でプログラミング：**
-```sh
-# STM32CubeIDE: 実行 → デバッグ（F11 でステップ、F8 で再開）
-# またはコマンドラインで：
-arm-none-eabi-gdb Debug/MXC-03.elf \
-  -ex "target extended-remote :3333" \
-  -ex "monitor program Debug/MXC-03.hex" \
-  -ex "quit"
-```
+---
 
-**シリアルコンソール（オプション）：**
-```sh
-# デバッグ出力の監視（UART @115200 baud）：
-picocom -b 115200 /dev/ttyUSB0
-# または Windows の場合：
-putty.exe (115200, COM3)
-```
+## ピン割り当て（CubeMX / `stm32h7xx_hal_msp.c` 準拠）
 
-**ホスト上での USB オーディオ：**
-- Nucleo の USB ポートをホストコンピュータに接続
-- ホストが「STM32 USB Audio Device」として認識
-- オーディオ再生は埋め込みエフェクトチェーンを経由
-- キャプチャデバイスはマイク入力を記録
+| 機能 | ペリフェラル | ピン | 役割 |
+|---|---|---|---|
+| **ADC 入力 & マスタークロック** | `SAI4_Block_A` (Master RX) | `PE2` (`MCLK_A`), `PE4` (`FS_A`), `PE5` (`SCK_A`), `PE6` (`SD_A`) | 外部 ADC 受信＋全系への MCLK / LRCLK / BCLK 供給 |
+| **DAC 出力（モニター）** | `SAI4_Block_B` (Slave TX) | `PE3` (`SD_B`) | `SAI4_A` 同期でのステレオ 32-bit I2S 出力 |
+| **Front USB (F411) 受信** | `SAI1_Block_A` (Slave RX) | `PD6` (`SD_A`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
+| **Rear USB (増設) 受信** | `SAI1_Block_B` (Slave RX) | `PF6` (`SD_B`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
+| **LinkSync ハンドシェイク** | `GPIO` | `PF7` (`H723_READY_OUT`), `PF8` (`F411_READY_IN`) | F411 との同期状態通知（`0x96A5` パターン検出後に High） |
+| **USB Audio (Main)** | `USB_OTG_HS` (FS PHY) | `PA11` (`DM`), `PA12` (`DP`), `PA8` (`SOF`) | ホスト PC との UAC 1.0 非同期オーディオ通信 |
+| **Feedback 用 LRCLK 計測** | `TIM4` (External Clock 1) | `PD12` (`TIM4_CH1`) | `SAI4_FS_A` (48 kHz) の立ち上がりエッジをカウント |
+| **ロータリーエンコーダ** | `TIM3` (Encoder TI12) | `PC6` (`CH1`), `PC7` (`CH2`) | 音量・チャンネル操作（×4 デコード、4 カウント＝1 ステップ） |
+| **ユーザーボタン** | `BSP_PB` (`EXTI15_10`) | オンボード青ボタン (`BUTTON_USER`) | 短押し: 決定/モード切替 (`E`)、500 ms 以上長押し: ホーム復帰 (`R`) |
+| **OLED シミュレータ / UART** | `USART3` (`COM1`) | ST-Link VCP (`115200 bps`) | `0xFF 0xAA` + 1024 byte VRAM 送信、キーボードコマンド受信 |
 
-### プロジェクト構成
+---
 
-```
+## ディレクトリ・モジュール構成
+
+```text
 MXC-03/
 ├── Core/
-│   ├── Inc/              # ユーザーコード（C++17）
-│   │   ├── audio_system.hpp        # オーディオ設定、バッファ、ミキサー
-│   │   ├── audio_ring_buffer.hpp   # ロックフリーリングバッファテンプレート
-│   │   ├── effects_chain.hpp       # エフェクトスロット管理
-│   │   ├── effector.hpp            # 抽象エフェクト基底クラス
-│   │   ├── auto_wah.hpp            # エンベロープフォロイングフィルタ
-│   │   ├── bass_preamp.hpp         # ベース/トレブル EQ
-│   │   ├── display_engine.hpp      # OLED グラフィックスプリミティブ
-│   │   ├── ui_controller.hpp       # ステートマシン、コマンド
-│   │   ├── main.h                  # HAL/USB/CubeMX ヘッダ
-│   │   └── stm32h7xx_*_conf.h      # ハードウェア設定（生成）
-│   │
-│   ├── Src/              # 実装（C++/C）
-│   │   ├── main.cpp                  # イベントループ、HAL 初期化
-│   │   ├── audio_system.cpp          # バッファ・ミキサー実装
-│   │   ├── effects_chain.cpp         # チェーン処理ロジック
-│   │   ├── auto_wah.cpp              # オートワウ DSP
-│   │   ├── bass_preamp.cpp           # EQ DSP
-│   │   ├── display_engine.cpp        # OLED レンダリング
-│   │   ├── ui_controller.cpp         # UI ステート処理
-│   │   └── stm32h7xx_*.[c|s]         # HAL 初期化
-│   │
-│   └── Startup/
-│       └── startup_stm32h723zgtx.s   # ARM アセンブリスタートアップ
-│
-├── Drivers/
-│   ├── CMSIS/                 # Cortex-M7 コアコアファイル
-│   ├── STM32H7xx_HAL_Driver/  # 抽象化レイヤ
-│   └── BSP/                   # ボードサポートパッケージ
-│
-├── Middlewares/
-│   └── ST/STM32_USB_Device_Library/   # USB デバイスクラス
-│       └── Class/AUDIO/               # UAC 2.0（ユーザー改変）
-│
+│   ├── Inc/
+│   │   ├── audio_system.hpp        # オーディオ設定、DMAバッファ宣言、Mixer状態
+│   │   ├── audio_ring_buffer.hpp   # std::atomic ロックフリー・リングバッファ
+│   │   ├── effector.hpp            # エフェクター抽象基底クラス
+│   │   ├── effects_chain.hpp       # 5スロット・エフェクトチェーン管理
+│   │   ├── bass_preamp.hpp         # 2バンド・ベースプリアンプ (Low/High Shelf)
+│   │   ├── auto_wah.hpp            # エンベロープ追従オートワウ
+│   │   ├── display_engine.hpp      # 128x64 1bpp VRAM 描画・UART 転送
+│   │   ├── font5x7_ascii.hpp       # 5x7 ASCII ビットマップフォント
+│   │   ├── ui_controller.hpp       # 3モード UI ステートマシン
+│   │   └── ui_input_manager.hpp    # TIM3 エンコーダ / ボタン / UART 入力統合
+│   └── Src/
+│       ├── main.cpp                # ペリフェラル初期化、SAI DMA 処理、LinkSync
+│       ├── audio_system.cpp        # DMAバッファ (.sram4配置含む)・リングバッファ実体
+│       ├── effects_chain.cpp       # エフェクトチェーン実行
+│       ├── bass_preamp.cpp         # CMSIS-DSP Biquad 係数計算・フィルタ処理
+│       ├── auto_wah.cpp            # エンベロープ検出・動的フィルタ更新
+│       ├── display_engine.cpp      # 描画プリミティブ実装
+│       ├── ui_controller.cpp       # メーター描画・ゲイン調整コマンド処理
+│       └── ui_input_manager.cpp    # 入力ポーリング・長押し判定
+├── Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/
+│   ├── Inc/usbd_audio.h            # UAC 1.0 定義（非同期 Feedback 拡張）
+│   └── Src/usbd_audio.c            # UAC 1.0 + TIM4/SOF 計測 Feedback + Alt切替制御
 ├── USB_DEVICE/
-│   ├── App/                   # USB デバイスアプリケーション
-│   └── Target/                # USB 設定（VID/PID、ディスクリプタ）
-│
+│   ├── App/usbd_audio_if.c         # USB 受信 → mainUSBRxBuffer 橋渡し
+│   ├── App/usbd_desc.c             # USB デバイスディスクリプタ（Product: "MXC-03"）
+│   └── Target/usbd_conf.c          # USB_OTG_HS FIFO 設定 (RX:0x200, TX0:0x80, TX1:0x172)
 ├── Simulation/
-│   └── oled_simulator.py      # Python OLED 可視化
-│
-├── Debug/                     # ビルド出力（生成）
-├── MXC-03.ioc                 # CubeMX デバイス設定
-├── STM32H723ZGTX_FLASH.ld     # リンカスクリプト（Flash）
-├── STM32H723ZGTX_RAM.ld       # リンカスクリプト（RAM、テスト用）
-├── compile_commands.json      # clangd LSP 設定
-└── README.md                  # このファイル
+│   └── oled_simulator.py           # Pygame による 128x64 OLED ライブシミュレータ
+└── MXC-03.ioc                      # STM32CubeMX 構成ファイル
 ```
 
-### コード組織
+---
 
-**ネームスペース & モジュール：**
+## リアルタイム処理フロー
 
-- **`Audio::`** – オーディオ処理コア
-  - `Math` – 数学定数（π、サンプルレート変換）
-  - `Convert` – 型変換（int/float 双方向）
-  - `Config` – グローバルオーディオ設定
-  - `Mixer` – ブロック毎のミキシング・係数計算
-  
-- **`FX::`** – エフェクトネームスペース
-  - `Chain` – スロット管理、処理、バイパス制御
-  - `Auto_Wah` – エンベロープフォロイアークラス
-  - `Bass_Preamp` – EQ クラス
+1. **割り込み駆動のオーディオパイプライン（1 ms 周期）**
+   - `SAI4_Block_A`（ADC 受信）の BDMA Half/Full 完了コールバック（`HAL_SAI_RxHalfCpltCallback` / `HAL_SAI_RxCpltCallback`）を基準に、48 フレーム（1 ms）ごとに `handleAudioBlock()` を実行します。
+   - 処理順：
+     1. ADC 入力（`I1` / `I2`）を 32-bit int → float 変換＆ゲイン適用
+     2. `processFX()` で有効なエフェクトチェーンを通過（楽器入力のみに適用）
+     3. `mixMainUSBAudio()` で `mainUSBRxBuffer`（H723 USB）を加算
+     4. `mixFrontUSBAudio()` で `frontUSBRxBuffer`（F411 I2S、LinkSync 確立時のみ＋フェードイン）を加算
+     5. `mixRearUSBAudio()` で `rearUSBRxBuffer`（増設 I2S）を加算
+     6. `processOutput()` でマスターゲイン適用・32-bit 飽和演算 (`__SSAT`) して `monitorTxBuffer`（`SAI4_Block_B`）へ出力
+2. **メインループ（非リアルタイム処理）**
+   - `F411_READY_IN` の監視と切断時のバッファクリア／LinkSync リセット
+   - `UiInput::processLoop()` によるロータリーエンコーダ・ボタン長押し処理および必要時の画面再描画
 
-- **`Display::`** – OLED グラフィックス
-  - VRAM バッファ、ピクセル/バー描画、テキストレンダリング
+---
 
-- **`UI::`** – ユーザーインターフェース ステートマシン
-  - モード enum、ステート struct、コマンドディスパッチ
+## ビルド・実行方法
 
-### 主要な技術的判断
+### 1. ファームウェアのビルド＆書き込み
+1. **STM32CubeIDE 1.17.0** で本プロジェクト（`MXC-03`）を開く。
+2. `Project → Build All` でビルド。
+3. NUCLEO-H723ZG を ST-Link で接続し、`Run → Debug` で書き込み・実行。
 
-**非同期 USB フィードバック：**
-- USB 2.0 フィードバックエンドポイント（EP IN）を 10.14 固定小数点精度で実装
-- ホストが SOF 境界でリクエスト、ファームウェアが適応サンプルレート補正で応答
-- リングバッファ充填度が ±200 Hz 周波数調整を駆動（適応クロック調整）
-- FNSOF パリティゲーティングで冗長フィードバックパケットを削減（ジッタ低減）
-
-**ロックフリーリングバッファ：**
-- `std::atomic` メモリットを使用したテンプレートベース単一生産者/消費者設計
-- DMA と USB ISR が同時実行かつロックなし（パフォーマンス最適化）
-- 可変サンプル数とフレームアラインメント対応
-
-**モジュール化エフェクトチェーン：**
-- 抽象的な `Effector` 基底クラスで新規エフェクト追加が容易
-- 各エフェクトスロットは独立して設定可能かつバイパス可能
-- 5 スロットチェーン、係数はパラメータ変更時に事前計算（実時間ループでなく）
-
-**OLED ディスプレイとシリアルシミュレータ：**
-- 埋め込み OLED は UART 接続シミュレータに直接描画
-- Python `oled_simulator.py` は受信フレームをオフラインレンダリング
-
-### 使用例
-
-**1. ビルド & フラッシュ**
-```sh
-# STM32CubeIDE で：
-プロジェクト → すべてビルド
-実行 → デバッグ
-# (デバッガが main で停止したら F8 で再開)
-
-# 確認：
-picocom -b 115200 /dev/ttyUSB0
-# ディスプレイ/UI モジュールからのデバッグ出力が表示される
-```
-
-**2. ベース/トレブル調整（シリアルコマンド）**
-```sh
-# シリアルコマンド送信（UART 前提）：
-echo "B 50" > /dev/ttyUSB0    # ベース: 最大値の 50%
-echo "T 30" > /dev/ttyUSB0    # トレブル: 最大値の 30%
-# 結果: OLED がリアルタイム更新
-```
-
-**3. エフェクトバイパストグル**
-```sh
-# UI モード: 'F'（fx チャネル）を送信して '1'（スロット 1）+ '+'（バイパストグル）
-# エフェクトチェーンステートが OLED で更新
-```
-
-**4. Python OLED シミュレーション**
-```sh
+### 2. Python OLED シミュレータの起動（任意）
+```bash
+pip install pyserial pygame
 cd Simulation
-python3 oled_simulator.py /dev/ttyUSB0
-# Pygame ウィンドウが開き、ライブ OLED フレームが表示される
+# oled_simulator.py 内の COM_PORT（デフォルト 'COM3'）を環境に合わせて変更
+python oled_simulator.py
 ```
 
-### に貢献する
+**操作方法（シミュレータのキーボード ／ 実機エンコーダ＋ボタン共通）：**
+- `A` / `D`（エンコーダ左／右回転）：マスター音量調整、チャンネル選択、選択チャンネルの音量調整
+- `E`（ユーザーボタン短押し）：モード遷移（`Home(Master)` → `SelectChannel` → `AdjustChannelVol` ⇄ `SelectChannel`）
+- `R`（ユーザーボタン 500 ms 長押し）：ホーム画面（`HomeAdjustMasterVol`）へ復帰
 
-バグ報告と機能提案を歓迎します。以下の手順を従ってください：
+---
 
-1. **問題報告：**
-   - OS、ツールチェーンバージョン、再現手順を記載
-   - デバッグログを添付（該当する場合は USB パケットダンプ）
-   
-2. **変更提案：**
-   - フィーチャーブランチを作成：`git checkout -b feature/your-feature`
-   - すべてのコードが `clangd` リンティングに合格することを確認
-   - 変更内容と根拠をまとめた PR を投稿
+## 既知の課題・今後の予定
 
-3. **コードスタイル：**
-   - 公開 API には Doxygen 形式でドキュメント化
-   - 自動生成コード（CubeMX）とユーザー変更（USER CODE セクション）を明確に区別
-   - 実機でテストしてから投稿
+- [x] **#001 Apple デバイスで最初の 1 回のみ再生できない問題** — `SET_INTERFACE(1, 1)` での即時 Feedback プライミング、全フレーム再投入、UAC 1.0 ディスクリプタ修正により解消（F411 にて実機検証済み・H723 へ同一実装を反映済み）。
+- [ ] **#002 PS4 / Nintendo Switch などのコンソール機が USB Feedback に非対応な問題** — コンソール接続を集約する F411 側で、Feedback 未回収ホストを自動判定してソフト側レート追従（微小リサンプリング等）を行う対策を検討中。
+- [ ] **#003 録音デバイス（USB Audio IN）対応** — メイン機（H723）側での双方向オーディオ化（UAC 1.0 拡張または TinyUSB による UAC 2.0 化を検討中）。
+- [ ] 実機 OLED ディスプレイ接続およびエフェクトパラメータの UI 操作対応。
 
-### トラブルシューティング
+---
 
-| 症状 | 原因 | 解決策 |
-|------|------|--------|
-| **USB が認識されない** | USB ディスクリプタ不足または VID/PID 競合 | `USB_DEVICE/Target/usbd_desc.c` で唯一の VID/PID 定義を確認 |
-| **オーディオが途切れる** | バッファアンダーラン or DMA 設定不適切 | `d_usbRxAvailableFrames` デバッグ変数でリングバッファ充填度確認 |
-| **エフェクトチェーン無音** | エフェクトがバイパスされるまたはボリュームが 0 | シリアルコマンドで チャネル有効化、マスタボリューム調整 |
-| **clangd インクルードエラー** | クエリドライバパスデリミタ問題（Windows） | `.vscode/settings.json` でコンマ区切りインクルード設定を確認 |
-| **OLED ディスプレイ表示なし** | UART 未接続またはシリアルボーレート不一致 | UART @ 115200 baud 確認；`display_engine.cpp` 初期化確認 |
+## ライセンス
 
-### パフォーマンス指標
-
-- **CPU 負荷**: 約 40%（48 kHz ステレオ、5 エフェクトチェーン有効、Cortex-M7 @ 480 MHz）
-- **オーディオレイテンシ**: ~10 ms ラウンドトリップ（USB + DSP）
-- **メモリ:**
-  - Flash: ~250 KB（コード + データ）
-  - SRAM4: ~80 KB（オーディオバッファ、USB キュー）
-- **ジッタ:** ±2 サンプル（USB アイソクロナスタイミング解析で検証）
-
-### 参考資料
-
-- [STM32H7 リファレンスマニュアル](https://www.st.com/resource/en/reference_manual/rm0399-stm32h745-755-757-and-767-advanced-arm-based-32-bit-mcus-stmicroelectronics.pdf)
-- [USB Audio Class 2.0 仕様書](https://www.usb.org/sites/default/files/Audio10.pdf)
-- [ARM CMSIS-DSP ユーザーガイド](https://arm-software.github.io/CMSIS_5/DSP/html/index.html)
-- [STM32CubeIDE ドキュメント](https://wiki.st.com/stm32cubeide)
-
-### ライセンス
-
-このプロジェクトはデュアルライセンスです：
-- **ファームウェア（C++ オーディオ処理 & エフェクト）：** BSD 3-Clause
-- **STM32 HAL & ミドルウェア：** STMicroelectronics 専有（`Drivers/` と `Middlewares/` 内のライセンスファイル参照）
-- **自動生成コード（CubeMX）：** CubeMX 設定に従う
-
-詳細は [LICENSE.md](LICENSE.md) をご覧ください。
+- ユーザー実装コード（C++ オーディオ処理・DSP・UI・シミュレータ）: BSD 3-Clause（詳細は [LICENSE.md](LICENSE.md) 参照）
+- STM32 HAL / CMSIS / USB Middleware: STMicroelectronics / ARM の各ライセンスに従います。
