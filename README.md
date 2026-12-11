@@ -19,7 +19,7 @@
    - `SET_INTERFACE(1, 1)` での即時プライミングと `DataIn` / `IsoINIncomplete` での全フレーム（偶数・奇数フレーム 100%）再投入により、厳格な **Apple（macOS / iOS）** および **Windows** の両方で初回から安定再生できます。
 2. **2 マイコン間 I2S 接続の位相・ビットずれ防止（独自 LinkSync プロトコル）**
    - I2S Slave TX（F411）↔ SAI Slave RX（H723）は起動順やクロック投入タイミングによって 1 ビット／1 フレームずれて爆音ノイズになる問題があります。
-   - そこで `H723_READY_OUT` (`PF7`) / `F411_READY_IN` (`PF8`) の 2 線ハンドシェイクと **同期用ダミーパターン `0x96A5`** を導入し、8 ブロック連続で正常受信を確認してからロック確立＋20 ms フェードインで音声を開くことで、起動順を問わず無ノイズで接続できます。
+   - そこで `H723_READY_OUT` (`PF7`) / `F411_READY_IN` (`PF8`) の 2 線ハンドシェイクと **L/R 独立の同期用ダミーパターン（L: `0x96A5` / R: `0x5A69`）** を導入し、8 ブロック連続一致でビットずれ・L/R 反転がないことを確認したのち、実音声への切替完了を待ってから 20 ms フェードインで開くことで、起動順を問わず無ノイズで接続できます。
 3. **リアルタイム DSP（C++17 / CMSIS-DSP / ロックフリー設計）**
    - 48 kHz / 1 ms（48 フレーム）ブロック単位で 32-bit float 内部処理を実行。
    - USB 受信割り込みと SAI DMA 割り込み間のデータ受け渡しは `std::atomic` ベースの **ロックフリー・リングバッファ** (`AudioRingBuffer`) を使用し、割り込み禁止区間を最小化しています。
@@ -105,7 +105,7 @@ flowchart LR
 | **DAC 出力（モニター）** | `SAI4_Block_B` (Slave TX) | `PE3` (`SD_B`) | `SAI4_A` 同期でのステレオ 32-bit I2S 出力 |
 | **Front USB (F411) 受信** | `SAI1_Block_A` (Slave RX) | `PD6` (`SD_A`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
 | **Rear USB (増設) 受信** | `SAI1_Block_B` (Slave RX) | `PF6` (`SD_B`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
-| **LinkSync ハンドシェイク** | `GPIO` | `PF7` (`H723_READY_OUT`), `PF8` (`F411_READY_IN`) | F411 との同期状態通知（`0x96A5` パターン検出後に High） |
+| **LinkSync ハンドシェイク** | `GPIO` | `PF7` (`H723_READY_OUT`), `PF8` (`F411_READY_IN`) | F411 との同期状態通知（L:`0x96A5` / R:`0x5A69` パターン検出後に High） |
 | **USB Audio (Main)** | `USB_OTG_HS` (FS PHY) | `PA11` (`DM`), `PA12` (`DP`), `PA8` (`SOF`) | ホスト PC との UAC 1.0 非同期オーディオ通信 |
 | **Feedback 用 LRCLK 計測** | `TIM4` (External Clock 1) | `PD12` (`TIM4_CH1`) | `SAI4_FS_A` (48 kHz) の立ち上がりエッジをカウント |
 | **ロータリーエンコーダ** | `TIM3` (Encoder TI12) | `PC6` (`CH1`), `PC7` (`CH2`) | 音量・チャンネル操作（×4 デコード、4 カウント＝1 ステップ） |
