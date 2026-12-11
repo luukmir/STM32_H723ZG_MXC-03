@@ -113,7 +113,7 @@ extern uint32_t g_debug_dma_full_callbacks;
 
 #define AUDIO_PACKET_SZE(frq)                                                  \
   (uint8_t)(((frq * 2U * 2U) / 1000U + 4U) & 0xFFU),                           \
-      (uint8_t)((((frq * 2U * 2U) / 1000U) >> 8) & 0xFFU)
+      (uint8_t)((((frq * 2U * 2U) / 1000U + 4U) >> 8) & 0xFFU)
 
 #ifdef USE_USBD_COMPOSITE
 #define AUDIO_PACKET_SZE_WORD(frq) (uint32_t)((((frq) * 2U * 2U) / 1000U))
@@ -254,7 +254,7 @@ __ALIGN_BEGIN static uint8_t
         0x00,
         /* 1.00 */ /* bcdADC */
         0x01,
-        0x27, /* wTotalLength */
+        0x28, /* wTotalLength (9 + 12 + 10 + 9 = 40) */
         0x00,
         0x01, /* bInCollection */
         0x01, /* baInterfaceNr */
@@ -268,24 +268,25 @@ __ALIGN_BEGIN static uint8_t
         0x01, /* wTerminalType AUDIO_TERMINAL_USB_STREAMING   0x0101 */
         0x01,
         0x00, /* bAssocTerminal */
-        0x01, /* bNrChannels */
-        0x00, /* wChannelConfig 0x0000  Mono */
+        0x02, /* bNrChannels */
+        0x03, /* wChannelConfig 0x0003  Stereo (L|R) */
         0x00,
         0x00, /* iChannelNames */
         0x00, /* iTerminal */
         /* 12 byte*/
 
         /* USB Speaker Audio Feature Unit Descriptor */
-        0x09,                            /* bLength */
+        0x0A,                            /* bLength (7 + (2 + 1) * 1 = 10) */
         AUDIO_INTERFACE_DESCRIPTOR_TYPE, /* bDescriptorType */
         AUDIO_CONTROL_FEATURE_UNIT,      /* bDescriptorSubtype */
         AUDIO_OUT_STREAMING_CTRL,        /* bUnitID */
         0x01,                            /* bSourceID */
         0x01,                            /* bControlSize */
-        AUDIO_CONTROL_MUTE,              /* bmaControls(0) */
-        0,                               /* bmaControls(1) */
-        0x00,                            /* iTerminal */
-        /* 09 byte */
+        AUDIO_CONTROL_MUTE,              /* bmaControls(0) Master */
+        0x00,                            /* bmaControls(1) Left */
+        0x00,                            /* bmaControls(2) Right */
+        0x00,                            /* iFeature */
+        /* 10 byte */
 
         /* USB Speaker Output Terminal Descriptor */
         0x09,                            /* bLength */
@@ -379,7 +380,8 @@ __ALIGN_BEGIN static uint8_t
         USB_DESC_TYPE_ENDPOINT,            /* bDescriptorType */
         AUDIO_IN_EP,                       /* bEndpointAddress */
         0x11,                              /* bmAttributes */
-        AUDIO_IN_PACKET,                   /* wMaxPacketSize in Bytes */
+        LOBYTE(AUDIO_IN_PACKET),           /* wMaxPacketSize Lo (3 bytes) */
+        HIBYTE(AUDIO_IN_PACKET),           /* wMaxPacketSize Hi */
         0x01,                              /* bInterval 1ms */
         0x02,                              /* bRefresh 4ms = 2^2 */
         0x00,                              /* bSynchAddress */
@@ -404,6 +406,66 @@ __ALIGN_BEGIN static uint8_t
 
 static uint8_t AUDIOOutEpAdd = AUDIO_OUT_EP;
 static uint8_t AUDIOInEpAdd = AUDIO_IN_EP;
+
+static uint32_t s_fb_filtered_rate_q14 = (48U << 14);
+static int32_t s_fb_trim_q14_state = 0;
+
+static void Audio_ResetFeedbackTrim(void) {
+  s_fb_trim_q14_state = 0;
+}
+
+static uint32_t Audio_GetClampedFeedbackRateQ14(void) {
+  int32_t rate = (int32_t)s_fb_filtered_rate_q14 + s_fb_trim_q14_state;
+  if (rate < (int32_t)(47U << 14)) {
+    rate = (int32_t)(47U << 14);
+  } else if (rate > (int32_t)(49U << 14)) {
+    rate = (int32_t)(49U << 14);
+  }
+  return (uint32_t)rate;
+}
+
+static void Audio_QueueFeedbackPacket(USBD_HandleTypeDef *pdev,
+                                      USBD_AUDIO_HandleTypeDef *haudio,
+                                      uint32_t fb_rate_q14) {
+  static uint8_t fb_buf[4];
+
+#ifndef USB_OTG_HS_DEVICE
+#define USB_OTG_HS_DEVICE                                                      \
+  ((USB_OTG_DeviceTypeDef *)((uint32_t)USB_OTG_HS + USB_OTG_DEVICE_BASE))
+#endif
+
+  if (haudio->iso_cont.tx_flag != 0U) {
+    return;
+  }
+
+  uint32_t frame_number = (USB_OTG_HS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
+
+  uint8_t epnum = AUDIOInEpAdd & 0x7FU;
+  USB_OTG_INEndpointTypeDef *const ep =
+      (USB_OTG_INEndpointTypeDef *)((uint32_t)USB_OTG_HS +
+                                    USB_OTG_IN_ENDPOINT_BASE +
+                                    (epnum * USB_OTG_EP_REG_SIZE));
+
+  if ((ep->DIEPCTL & USB_OTG_DIEPCTL_EPENA) != 0U) {
+    return;
+  }
+
+  if (frame_number & 0x1U) {
+    ep->DIEPCTL |= USB_OTG_DIEPCTL_SD0PID_SEVNFRM;
+  } else {
+    ep->DIEPCTL |= USB_OTG_DIEPCTL_SODDFRM;
+  }
+
+  fb_buf[0] = (uint8_t)(fb_rate_q14 & 0xFFU);
+  fb_buf[1] = (uint8_t)((fb_rate_q14 >> 8) & 0xFFU);
+  fb_buf[2] = (uint8_t)((fb_rate_q14 >> 16) & 0xFFU);
+  fb_buf[3] = 0x00U;
+
+  if (USBD_LL_Transmit(pdev, AUDIOInEpAdd, fb_buf, 3U) == USBD_OK) {
+    haudio->iso_cont.tx_flag = 1U;
+    ++g_debug_feedback_packets;
+  }
+}
 /**
  * @}
  */
@@ -464,7 +526,7 @@ static uint8_t USBD_AUDIO_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
   /* USER CODE END */
 
   haudio->alt_setting = 0U;
-  haudio->offset = AUDIO_OFFSET_UNKNOWN;
+  haudio->offset = AUDIO_OFFSET_NONE;
   haudio->wr_ptr = 0U;
   haudio->rd_ptr = 0U;
   haudio->rd_enable = 0U;
@@ -472,7 +534,7 @@ static uint8_t USBD_AUDIO_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
   /* USER CODE BEGIN */
   /* User customization: initialize async feedback controller state. */
   haudio->iso_cont.fnsof = 0U;
-  haudio->iso_cont.tx_flag = 1U;
+  haudio->iso_cont.tx_flag = 0U;
   /* USER CODE END */
 
   /* Initialize the Audio output Hardware layer */
@@ -481,9 +543,8 @@ static uint8_t USBD_AUDIO_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
     return (uint8_t)USBD_FAIL;
   }
 
-  /* Prepare Out endpoint to receive 1st packet */
-  (void)USBD_LL_PrepareReceive(pdev, AUDIOOutEpAdd, haudio->buffer,
-                               AUDIO_OUT_PACKET);
+  /* Do NOT arm EP OUT while alt_setting == 0 (Zero-Bandwidth).
+     EP OUT and Feedback IN are armed on SET_INTERFACE(1, 1). */
 
   return (uint8_t)USBD_OK;
 }
@@ -613,8 +674,51 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
 
     case USB_REQ_SET_INTERFACE:
       if (pdev->dev_state == USBD_STATE_CONFIGURED) {
-        if ((uint8_t)(req->wValue) <= USBD_MAX_NUM_INTERFACES) {
-          haudio->alt_setting = (uint8_t)(req->wValue);
+        const uint8_t if_num = (uint8_t)(req->wIndex & 0xFFU);
+        const uint8_t alt_num = (uint8_t)(req->wValue & 0xFFU);
+
+        if ((if_num == 0x00U) && (alt_num == 0x00U)) {
+          /* AudioControl interface only has Alt 0; accept as no-op. */
+        } else if ((if_num == 0x01U) && (alt_num <= 0x01U)) {
+          haudio->alt_setting = alt_num;
+
+          if (alt_num == 0U) {
+            haudio->wr_ptr = 0U;
+            haudio->rd_ptr = 0U;
+            haudio->rd_enable = 0U;
+            haudio->offset = AUDIO_OFFSET_NONE;
+
+            ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
+                ->AudioCmd(&haudio->buffer[0], 0U, AUDIO_CMD_STOP);
+          } else {
+            uint8_t out_epnum = AUDIOOutEpAdd & 0x7FU;
+            USB_OTG_OUTEndpointTypeDef *const out_ep =
+                (USB_OTG_OUTEndpointTypeDef *)((uint32_t)USB_OTG_HS +
+                                               USB_OTG_OUT_ENDPOINT_BASE +
+                                               (out_epnum *
+                                                USB_OTG_EP_REG_SIZE));
+
+            haudio->wr_ptr = 0U;
+            haudio->rd_ptr = 0U;
+            haudio->rd_enable = 0U;
+            haudio->offset = AUDIO_OFFSET_NONE;
+
+            ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
+                ->AudioCmd(&haudio->buffer[0], AUDIO_TOTAL_BUF_SIZE / 2U,
+                           AUDIO_CMD_START);
+
+            /* Arm OUT EP if not already enabled. */
+            if ((out_ep->DOEPCTL & USB_OTG_DOEPCTL_EPENA) == 0U) {
+              (void)USBD_LL_PrepareReceive(pdev, AUDIOOutEpAdd, haudio->buffer,
+                                           AUDIO_OUT_PACKET);
+            }
+
+            /* Prime Feedback EP immediately so AppleUSBAudio receives valid
+               feedback from the very first frame of Alt 1. */
+            Audio_ResetFeedbackTrim();
+            Audio_QueueFeedbackPacket(pdev, haudio,
+                                      Audio_GetClampedFeedbackRateQ14());
+          }
         } else {
           /* Call the error management function (command will be NAKed */
           USBD_CtlError(pdev, req);
@@ -677,6 +781,11 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 
   if (epnum == (AUDIOInEpAdd & 0xFU)) {
     haudio->iso_cont.tx_flag = 0U;
+
+    /* Immediately arm feedback for the next USB frame (covers both even/odd). */
+    if (haudio->alt_setting == 1U) {
+      Audio_QueueFeedbackPacket(pdev, haudio, Audio_GetClampedFeedbackRateQ14());
+    }
   }
   /* USER CODE END */
 
@@ -684,12 +793,10 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
   return (uint8_t)USBD_OK;
 }
 
-static uint32_t Audio_MeasureHardwareFeedbackRate(void)
+static uint32_t Audio_MeasureHardwareFeedbackRate(uint8_t is_streaming)
 {
   static uint16_t last_cnt = 0U;
   static uint32_t sof_window_cnt = 0U;
-  static uint32_t filtered_rate_q14 = (48U << 14);
-  static int32_t trim_q14_state = 0;
   static uint8_t init_done = 0U;
   const uint32_t measurement_window_sofs = 32U; // 32 SOF = 32 ms
 
@@ -699,7 +806,7 @@ static uint32_t Audio_MeasureHardwareFeedbackRate(void)
     last_cnt = current_cnt;
     sof_window_cnt = 0U;
     init_done = 1U;
-    return (48U << 14);
+    return Audio_GetClampedFeedbackRateQ14();
   }
 
   sof_window_cnt++;
@@ -708,53 +815,61 @@ static uint32_t Audio_MeasureHardwareFeedbackRate(void)
   if (sof_window_cnt >= measurement_window_sofs) {
     const uint16_t diff = (uint16_t)(current_cnt - last_cnt);
 
-    // 1msあたりのカウント数 = diff / 32
-    // UAC1.0の10.14形式: ((uint32_t)diff << 14) / 32
-    const uint32_t measured_rate_q14 =
-        ((uint32_t)diff << 14) / measurement_window_sofs;
+    // 正常範囲 (約 44kHz..52kHz 相当: 1408..1664 edges / 32ms) のみ取り込む
+    if ((diff >= 1408U) && (diff <= 1664U)) {
+      // 1msあたりのカウント数 = diff / 32
+      // UAC1.0の10.14形式: ((uint32_t)diff << 14) / 32
+      const uint32_t measured_rate_q14 =
+          ((uint32_t)diff << 14) / measurement_window_sofs;
 
-    filtered_rate_q14 =
-        ((filtered_rate_q14 * 31U) + measured_rate_q14) >> 5;
+      s_fb_filtered_rate_q14 =
+          ((s_fb_filtered_rate_q14 * 31U) + measured_rate_q14) >> 5;
+    }
 
     g_fb_debug.timer_diff = diff;
     g_fb_debug.measure_elapsed_ms = sof_window_cnt; // SOF回数 = 経過ms
-    g_fb_debug.raw_fb_q14 = filtered_rate_q14;
-    g_fb_debug.measured_hz = (filtered_rate_q14 * 1000U) >> 14;
+    g_fb_debug.raw_fb_q14 = s_fb_filtered_rate_q14;
+    g_fb_debug.measured_hz = (s_fb_filtered_rate_q14 * 1000U) >> 14;
 
     last_cnt = current_cnt;
     sof_window_cnt = 0U;
   }
 
-  /* --- バッファ残量による微小トリム --- */
+  /* --- バッファ残量による微小トリム (ストリーミング中かつ初回データ受信後のみ) --- */
   const int32_t available_frames = mainUSBRxBufferGetAvailableFrames();
   const int32_t buffer_error = available_frames - FB_TARGET_FRAMES;
   int32_t trim_q14 = 0;
 
-  if (buffer_error < -32 || buffer_error > 32) {
-    trim_q14 = -(buffer_error * 24);
-    if (trim_q14 > 4096) {
-      trim_q14 = 4096;
-    } else if (trim_q14 < -4096) {
-      trim_q14 = -4096;
+  if ((is_streaming != 0U) && (available_frames > 0)) {
+    if (buffer_error < -32 || buffer_error > 32) {
+      trim_q14 = -(buffer_error * 24);
+      if (trim_q14 > 4096) {
+        trim_q14 = 4096;
+      } else if (trim_q14 < -4096) {
+        trim_q14 = -4096;
+      }
+    } else {
+      trim_q14 = -(buffer_error * 16) / 128;
+      if (trim_q14 > 16) {
+        trim_q14 = 16;
+      } else if (trim_q14 < -16) {
+        trim_q14 = -16;
+      }
     }
+
+    s_fb_trim_q14_state = (s_fb_trim_q14_state * 7 + trim_q14) / 8;
+    trim_q14 = s_fb_trim_q14_state;
   } else {
-    trim_q14 = -(buffer_error * 16) / 128;
-    if (trim_q14 > 16) {
-      trim_q14 = 16;
-    } else if (trim_q14 < -16) {
-      trim_q14 = -16;
-    }
+    s_fb_trim_q14_state = 0;
+    trim_q14 = 0;
   }
 
-  trim_q14_state = (trim_q14_state * 7 + trim_q14) / 8;
-  trim_q14 = trim_q14_state;
-
-  const int32_t final_rate_q14 = (int32_t)filtered_rate_q14 + trim_q14;
+  const uint32_t final_rate_q14 = Audio_GetClampedFeedbackRateQ14();
   g_fb_debug.buf_error = buffer_error;
   g_fb_debug.trim_q14 = trim_q14;
-  g_fb_debug.final_fb_q14 = (uint32_t)final_rate_q14;
+  g_fb_debug.final_fb_q14 = final_rate_q14;
 
-  return (uint32_t)final_rate_q14;
+  return final_rate_q14;
 }
 
 void CheckRateDelta_1s(void)
@@ -872,44 +987,14 @@ static uint8_t USBD_AUDIO_SOF(USBD_HandleTypeDef *pdev) {
     return (uint8_t)USBD_OK;
   }
 
-  typedef union {
-    uint32_t rate;
-    uint8_t fbbuf[4];
-  } R2FBB;
-  R2FBB fb_data;
-
-#ifndef USB_OTG_HS_DEVICE
-#define USB_OTG_HS_DEVICE                                                      \
-  ((USB_OTG_DeviceTypeDef *)((uint32_t)USB_OTG_HS + USB_OTG_DEVICE_BASE))
-#endif
-
   // ★重要: エンドポイントの送信ビジー状態に関わらず、毎SOFで測定・集計を実行
-  uint32_t current_fb_rate = Audio_MeasureHardwareFeedbackRate();
+  uint8_t is_streaming = (haudio->alt_setting == 1U) ? 1U : 0U;
+  uint32_t current_fb_rate = Audio_MeasureHardwareFeedbackRate(is_streaming);
   CheckRateDelta_1s();
 
-  if (haudio->iso_cont.tx_flag == 0U) {
-    uint32_t frame_number = (USB_OTG_HS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
-
-    uint8_t epnum = AUDIOInEpAdd & 0x7FU;
-    USB_OTG_INEndpointTypeDef *const ep =
-        (USB_OTG_INEndpointTypeDef *)((uint32_t)USB_OTG_HS +
-                                      USB_OTG_IN_ENDPOINT_BASE +
-                                      (epnum * USB_OTG_EP_REG_SIZE));
-
-    if (frame_number & 0x1) {
-      ep->DIEPCTL |= USB_OTG_DIEPCTL_SD0PID_SEVNFRM;
-    } else {
-      ep->DIEPCTL |= USB_OTG_DIEPCTL_SODDFRM;
-    }
-
-    fb_data.rate = current_fb_rate;
-    fb_data.fbbuf[3] = 0x00;
-
-    if (USBD_LL_Transmit(pdev, AUDIOInEpAdd, (uint8_t *)fb_data.fbbuf, 3U) ==
-        USBD_OK) {
-      haudio->iso_cont.tx_flag = 1U;
-      ++g_debug_feedback_packets;
-    }
+  // Alt 1 ストリーミング中のみフィードバックを送信
+  if (is_streaming != 0U) {
+    Audio_QueueFeedbackPacket(pdev, haudio, current_fb_rate);
   }
 
   return (uint8_t)USBD_OK;
@@ -989,13 +1074,18 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
 
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
-  if (haudio != NULL) {
+  if ((haudio != NULL) && (epnum == (AUDIOInEpAdd & 0xFU))) {
     haudio->iso_cont.fnsof =
         (USB_OTG_HS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
 
     if (haudio->iso_cont.tx_flag == 1U) {
       haudio->iso_cont.tx_flag = 0U;
       USBD_LL_FlushEP(pdev, AUDIOInEpAdd);
+    }
+
+    /* Immediately re-arm feedback for the next USB frame (covers both even/odd). */
+    if (haudio->alt_setting == 1U) {
+      Audio_QueueFeedbackPacket(pdev, haudio, Audio_GetClampedFeedbackRateQ14());
     }
   }
   /* USER CODE END */
@@ -1020,13 +1110,14 @@ static uint8_t USBD_AUDIO_IsoOutIncomplete(USBD_HandleTypeDef *pdev,
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   /* USER CODE BEGIN */
-  /* User customization: flush incomplete OUT packet before re-arming receive. */
-  (void)USBD_LL_FlushEP(pdev, epnum);
+  /* Do NOT flush shared RX FIFO (USB_FlushRxFifo would drop EP0 packets). */
   /* USER CODE END */
 
-  /* Prepare Out endpoint to receive next audio packet */
-  (void)USBD_LL_PrepareReceive(pdev, epnum, &haudio->buffer[haudio->wr_ptr],
-                               AUDIO_OUT_PACKET);
+  /* Re-arm Out endpoint only while streaming (Alt 1). */
+  if (haudio->alt_setting == 1U) {
+    (void)USBD_LL_PrepareReceive(pdev, epnum, &haudio->buffer[haudio->wr_ptr],
+                                 AUDIO_OUT_PACKET);
+  }
 
   return (uint8_t)USBD_OK;
 }
@@ -1077,15 +1168,6 @@ static uint8_t USBD_AUDIO_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
     if ((haudio->wr_ptr + AUDIO_OUT_PACKET) > AUDIO_TOTAL_BUF_SIZE) {
       /* All buffers are full: roll back */
       haudio->wr_ptr = 0U;
-
-      if (haudio->offset == AUDIO_OFFSET_UNKNOWN) {
-        ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
-            ->AudioCmd(&haudio->buffer[0], AUDIO_TOTAL_BUF_SIZE / 2U,
-                       AUDIO_CMD_START);
-        haudio->offset = AUDIO_OFFSET_NONE;
-
-        haudio->iso_cont.tx_flag = 0U;
-      }
     }
 
     if (haudio->rd_enable == 0U) {
@@ -1094,9 +1176,12 @@ static uint8_t USBD_AUDIO_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
       }
     }
 
-    /* Prepare Out endpoint to receive next audio packet */
-    (void)USBD_LL_PrepareReceive(
-        pdev, AUDIOOutEpAdd, &haudio->buffer[haudio->wr_ptr], AUDIO_OUT_PACKET);
+    /* Prepare Out endpoint to receive next audio packet while streaming */
+    if (haudio->alt_setting == 1U) {
+      (void)USBD_LL_PrepareReceive(
+          pdev, AUDIOOutEpAdd, &haudio->buffer[haudio->wr_ptr],
+          AUDIO_OUT_PACKET);
+    }
   }
 
   return (uint8_t)USBD_OK;
