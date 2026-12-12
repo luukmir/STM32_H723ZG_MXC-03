@@ -7,7 +7,7 @@
 #include "audio_system.hpp"
 #include "effects_chain.hpp"
 #include "link_sync.hpp"
-#include <algorithm>
+#include "usb_audio_app.hpp"
 #include <array>
 
 // C-linkage diagnostic counters referenced by usbd_audio.c / usbd_audio_if.c.
@@ -39,19 +39,32 @@ void processADCMonoRightChannelInput(uint32_t start, uint32_t numFrames) {
 }
 
 void mixMainUSBAudio(uint32_t numFrames, uint32_t numSamples) {
+  if (!UsbAudio::isSpeakerStreaming()) {
+    return;
+  }
+
   static std::array<int16_t, AudioConfig::FramesPerBlock * 2U> usbTemp{};
 
-  std::fill(usbTemp.begin(), usbTemp.end(), 0);
+  // Always drain the ring buffer while streaming (even if muted) so feedback
+  // stays locked and the buffer never overruns.
   mainUSBRxBuffer.read(usbTemp.data(), numSamples);
   g_debug_samples_out += numSamples;
+
+  const float32_t gainLeft{Mixer::param.gainMainUSB *
+                           UsbAudio::getSpeakerGainLeft()};
+  const float32_t gainRight{Mixer::param.gainMainUSB *
+                            UsbAudio::getSpeakerGainRight()};
+  if (gainLeft == 0.0f && gainRight == 0.0f) {
+    return;
+  }
 
   for (uint32_t j = 0U; j < numFrames; ++j) {
     const float32_t usbLeft{static_cast<float32_t>(usbTemp[j * 2U]) *
                             Audio::Convert::Int16ToFloat};
     const float32_t usbRight{static_cast<float32_t>(usbTemp[j * 2U + 1U]) *
                              Audio::Convert::Int16ToFloat};
-    Mixer::chLeft[j] += usbLeft * Mixer::param.gainMainUSB;
-    Mixer::chRight[j] += usbRight * Mixer::param.gainMainUSB;
+    Mixer::chLeft[j] += usbLeft * gainLeft;
+    Mixer::chRight[j] += usbRight * gainRight;
   }
 }
 

@@ -1,6 +1,7 @@
 /**
  * @file usb_audio_app.hpp
- * @brief TinyUSB UAC 1.0 Full-Duplex control state and Live Expressions diagnostics.
+ * @brief TinyUSB UAC 1.0 Full-Duplex control state, audio streaming hooks, and
+ * Live Expressions diagnostics.
  */
 
 #pragma once
@@ -9,11 +10,12 @@
 
 namespace UsbAudio {
 constexpr int16_t VolumeMinDb256{-20480}; // -80.0 dB (1/256 dB units)
-constexpr int16_t VolumeMaxDb256{1536};   //  +6.0 dB
+constexpr int16_t VolumeMaxDb256{0};      //   0.0 dB (unity gain at 100%)
 constexpr int16_t VolumeResDb256{128};    //   0.5 dB
 
 /** @brief Diagnostic snapshot for STM32CubeIDE Live Expressions. */
 struct DebugState {
+  // USB device & UAC control state
   volatile uint32_t mounted{0U};
   volatile uint32_t suspended{0U};
   volatile uint32_t mountCnt{0U};
@@ -33,6 +35,19 @@ struct DebugState {
   volatile uint8_t micMuteMaster{0U};
   volatile int16_t micVolMasterDb256{0};
   volatile uint32_t currentSampleRate{48000U};
+
+  // Speaker playback (ISO OUT) & Explicit Feedback (ISO IN 10.14)
+  volatile uint32_t rxPacketCnt{0U};
+  volatile uint32_t rxNonZeroPacketCnt{0U};
+  volatile uint32_t rxZlpCnt{0U};
+  volatile uint32_t rxBytesTotal{0U};
+  volatile uint32_t rxAvailFrames{0U};
+  volatile uint32_t rxOverrunCnt{0U};
+  volatile uint32_t rxUnderrunCnt{0U};
+  volatile uint32_t tim4Diff32ms{0U};
+  volatile uint32_t measuredHz{48000U};
+  volatile uint32_t fbValueQ16{48U << 16};
+  volatile int32_t fbTrimQ16{0};
 };
 
 /** @brief Query whether Speaker (OUT) interface is active (Alt 1). */
@@ -52,6 +67,18 @@ int16_t getSpeakerVolumeDb256();
 
 /** @brief Get Microphone master volume in 1/256 dB units. */
 int16_t getMicVolumeDb256();
+
+/** @brief Get precomputed linear gain [0.0, 1.0] for Speaker Left channel. */
+float getSpeakerGainLeft();
+
+/** @brief Get precomputed linear gain [0.0, 1.0] for Speaker Right channel. */
+float getSpeakerGainRight();
+
+/** @brief Get precomputed linear gain [0.0, 1.0] for Microphone Left channel. */
+float getMicGainLeft();
+
+/** @brief Get precomputed linear gain [0.0, 1.0] for Microphone Right channel. */
+float getMicGainRight();
 } // namespace UsbAudio
 
 /** @brief Global diagnostic variable for STM32CubeIDE Live Expressions. */

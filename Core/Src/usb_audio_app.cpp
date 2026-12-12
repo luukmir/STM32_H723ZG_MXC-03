@@ -1,25 +1,80 @@
 /**
  * @file usb_audio_app.cpp
- * @brief TinyUSB UAC 1.0 Full-Duplex control callbacks and runtime state (Step 2).
+ * @brief TinyUSB UAC 1.0 Full-Duplex control callbacks, speaker playback path,
+ * and explicit feedback synchronization (Step 3).
  */
 
 #include "usb_audio_app.hpp"
+#include "audio_system.hpp"
+#include "stm32h7xx_hal.h"
 #include "tusb.h"
 #include "usb_descriptors.h"
+
+#include <atomic>
+#include <cmath>
+
+extern "C" {
+extern volatile uint32_t g_debug_samples_in;
+}
 
 UsbAudio::DebugState gUsbAudioDbg{};
 
 namespace {
 constexpr uint8_t ChannelCountWithMaster{3U}; // 0: Master, 1: Left, 2: Right
+constexpr uint32_t BytesPerStereoFrame{MXC_USB_AUDIO_N_CHANNELS_RX *
+                                       MXC_USB_AUDIO_BYTES_PER_SAMPLE_RX};
+constexpr size_t MaxRxPacketSamples{CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX /
+                                    sizeof(int16_t)};
+
+// Explicit feedback constants (16.16 fixed-point; TinyUSB converts to 10.14
+// 3-byte format automatically for UAC 1.0 Full-Speed).
+constexpr uint32_t FeedbackNominalQ16{
+    (MXC_USB_AUDIO_SAMPLE_RATE / 1000U) << 16};
+constexpr uint32_t FeedbackMinQ16{
+    ((MXC_USB_AUDIO_SAMPLE_RATE / 1000U) - 1U) << 16};
+constexpr uint32_t FeedbackMaxQ16{
+    ((MXC_USB_AUDIO_SAMPLE_RATE / 1000U) + 1U) << 16};
+
+// TIM4 counts SAI4 LRCLK (48 kHz) on PD12. Measure over 32 USB RX frames (32 ms).
+constexpr uint32_t Tim4MeasureWindowFrames{32U};
+constexpr uint16_t Tim4DiffMinValid{1408U}; // ~44 kHz
+constexpr uint16_t Tim4DiffMaxValid{1664U}; // ~52 kHz
+
+// Target ring buffer fill level matches AudioRingBuffer::read() ready threshold
+// (USBRingBufferSize / 2 samples = USBRingBufferSize / 4 stereo frames = 512).
+constexpr int32_t RxTargetFrames{
+    static_cast<int32_t>(AudioConfig::USBRingBufferSize / 4U)};
+constexpr int32_t RxFineZoneFrames{32};
+constexpr int32_t TrimCoarseClampQ16{16384}; // +/-0.25 samples/ms
+constexpr int32_t TrimFineClampQ16{64};      // +/-0.001 samples/ms
 
 struct FeatureUnitState {
   uint8_t mute[ChannelCountWithMaster]{0U, 0U, 0U};
   int16_t volumeDb256[ChannelCountWithMaster]{0, 0, 0};
 };
 
+struct FeedbackState {
+  uint32_t baseRateQ16{FeedbackNominalQ16};
+  int32_t trimQ16{0};
+  uint16_t lastTim4Cnt{0U};
+  uint32_t windowCnt{0U};
+  bool tim4Initialized{false};
+};
+
 FeatureUnitState spkFeature{};
 FeatureUnitState micFeature{};
+FeedbackState fbState{};
 uint32_t currentSampleRate{MXC_USB_AUDIO_SAMPLE_RATE};
+
+std::atomic<bool> spkStreaming{false};
+std::atomic<bool> micStreaming{false};
+
+// Precomputed linear gains updated in Thread mode (EP0 control) and read in
+// Priority-1 BDMA audio ISR (32-bit aligned single-instruction VLDR/VSTR).
+volatile float spkGainLeft{1.0f};
+volatile float spkGainRight{1.0f};
+volatile float micGainLeft{1.0f};
+volatile float micGainRight{1.0f};
 
 int16_t clampVolumeDb256(int16_t vol) {
   if (vol < UsbAudio::VolumeMinDb256) {
@@ -29,6 +84,32 @@ int16_t clampVolumeDb256(int16_t vol) {
     return UsbAudio::VolumeMaxDb256;
   }
   return vol;
+}
+
+float computeChannelLinearGain(const FeatureUnitState &fu, uint8_t chIndex) {
+  if (fu.mute[0] != 0U || fu.mute[chIndex] != 0U) {
+    return 0.0f;
+  }
+
+  const int32_t totalDb256 =
+      static_cast<int32_t>(fu.volumeDb256[0]) +
+      static_cast<int32_t>(fu.volumeDb256[chIndex]);
+  if (totalDb256 <= UsbAudio::VolumeMinDb256) {
+    return 0.0f;
+  }
+  if (totalDb256 >= UsbAudio::VolumeMaxDb256) {
+    return 1.0f;
+  }
+
+  const float db = static_cast<float>(totalDb256) / 256.0f;
+  return powf(10.0f, db / 20.0f);
+}
+
+void updateFeatureGains() {
+  spkGainLeft = computeChannelLinearGain(spkFeature, 1U);
+  spkGainRight = computeChannelLinearGain(spkFeature, 2U);
+  micGainLeft = computeChannelLinearGain(micFeature, 1U);
+  micGainRight = computeChannelLinearGain(micFeature, 2U);
 }
 
 FeatureUnitState *findFeatureUnit(uint8_t entityId) {
@@ -54,6 +135,128 @@ void recordUnsupported(uint8_t entityOrEp, uint8_t ctrlSel, uint8_t bRequest) {
   gUsbAudioDbg.lastUnsupportedEntity = entityOrEp;
   gUsbAudioDbg.lastUnsupportedSel = ctrlSel;
   gUsbAudioDbg.lastUnsupportedReq = bRequest;
+}
+
+void resetFeedbackState() {
+  fbState.baseRateQ16 = FeedbackNominalQ16;
+  fbState.trimQ16 = 0;
+  fbState.lastTim4Cnt = static_cast<uint16_t>(TIM4->CNT);
+  fbState.windowCnt = 0U;
+  fbState.tim4Initialized = false;
+
+  gUsbAudioDbg.tim4Diff32ms = 0U;
+  gUsbAudioDbg.measuredHz = MXC_USB_AUDIO_SAMPLE_RATE;
+  gUsbAudioDbg.fbValueQ16 = FeedbackNominalQ16;
+  gUsbAudioDbg.fbTrimQ16 = 0;
+}
+
+void stopSpeakerStream() {
+  // Disable streaming flag first so Priority-1 BDMA ISR skips mainUSBRxBuffer
+  // before we reset its indices from Thread mode.
+  spkStreaming.store(false, std::memory_order_release);
+  __DMB();
+  mainUSBRxBuffer.reset();
+  fbState.trimQ16 = 0;
+  fbState.tim4Initialized = false;
+  fbState.windowCnt = 0U;
+
+  gUsbAudioDbg.spkAlt = 0U;
+  gUsbAudioDbg.rxAvailFrames = 0U;
+  gUsbAudioDbg.fbTrimQ16 = 0;
+}
+
+void startSpeakerStream(uint8_t alt) {
+  spkStreaming.store(false, std::memory_order_release);
+  __DMB();
+  mainUSBRxBuffer.reset();
+  mainUSBRxBuffer.clearStats();
+  resetFeedbackState();
+
+  tud_audio_fb_set(FeedbackNominalQ16);
+
+  gUsbAudioDbg.spkAlt = alt;
+  gUsbAudioDbg.rxAvailFrames = 0U;
+  gUsbAudioDbg.rxOverrunCnt = 0U;
+  gUsbAudioDbg.rxUnderrunCnt = 0U;
+
+  spkStreaming.store(true, std::memory_order_release);
+}
+
+uint32_t clampFeedbackQ16(int32_t fbQ16) {
+  if (fbQ16 < static_cast<int32_t>(FeedbackMinQ16)) {
+    return FeedbackMinQ16;
+  }
+  if (fbQ16 > static_cast<int32_t>(FeedbackMaxQ16)) {
+    return FeedbackMaxQ16;
+  }
+  return static_cast<uint32_t>(fbQ16);
+}
+
+void updateFeedbackOnRxPacket() {
+  // 1. Hardware SAI4 LRCLK rate measurement via TIM4 over 32 USB RX frames.
+  const uint16_t currentTim4Cnt = static_cast<uint16_t>(TIM4->CNT);
+  if (!fbState.tim4Initialized) {
+    fbState.lastTim4Cnt = currentTim4Cnt;
+    fbState.windowCnt = 0U;
+    fbState.tim4Initialized = true;
+  } else {
+    ++fbState.windowCnt;
+    if (fbState.windowCnt >= Tim4MeasureWindowFrames) {
+      const uint16_t diff =
+          static_cast<uint16_t>(currentTim4Cnt - fbState.lastTim4Cnt);
+      if (diff >= Tim4DiffMinValid && diff <= Tim4DiffMaxValid) {
+        // diff edges in 32 ms -> (diff / 32) << 16 == diff << 11 in 16.16.
+        const uint32_t measuredQ16 = static_cast<uint32_t>(diff) << 11;
+        fbState.baseRateQ16 =
+            ((fbState.baseRateQ16 * 31U) + measuredQ16) >> 5;
+      }
+
+      gUsbAudioDbg.tim4Diff32ms = diff;
+      gUsbAudioDbg.measuredHz = static_cast<uint32_t>(
+          (static_cast<uint64_t>(fbState.baseRateQ16) * 1000ULL) >> 16);
+
+      fbState.lastTim4Cnt = currentTim4Cnt;
+      fbState.windowCnt = 0U;
+    }
+  }
+
+  // 2. Buffer fill level P-trim (active once ring buffer finishes pre-fill).
+  const size_t availFrames = mainUSBRxBuffer.getAvailableFrames();
+  if (mainUSBRxBuffer.getIsReady()) {
+    const int32_t bufferError =
+        static_cast<int32_t>(availFrames) - RxTargetFrames;
+    int32_t rawTrimQ16 = 0;
+
+    if (bufferError < -RxFineZoneFrames || bufferError > RxFineZoneFrames) {
+      rawTrimQ16 = -(bufferError * 96);
+      if (rawTrimQ16 > TrimCoarseClampQ16) {
+        rawTrimQ16 = TrimCoarseClampQ16;
+      } else if (rawTrimQ16 < -TrimCoarseClampQ16) {
+        rawTrimQ16 = -TrimCoarseClampQ16;
+      }
+    } else {
+      rawTrimQ16 = -(bufferError * 64) / 128;
+      if (rawTrimQ16 > TrimFineClampQ16) {
+        rawTrimQ16 = TrimFineClampQ16;
+      } else if (rawTrimQ16 < -TrimFineClampQ16) {
+        rawTrimQ16 = -TrimFineClampQ16;
+      }
+    }
+
+    fbState.trimQ16 = (fbState.trimQ16 * 7 + rawTrimQ16) / 8;
+  } else {
+    fbState.trimQ16 = 0;
+  }
+
+  const uint32_t finalFbQ16 = clampFeedbackQ16(
+      static_cast<int32_t>(fbState.baseRateQ16) + fbState.trimQ16);
+  tud_audio_fb_set(finalFbQ16);
+
+  gUsbAudioDbg.rxAvailFrames = static_cast<uint32_t>(availFrames);
+  gUsbAudioDbg.rxOverrunCnt = mainUSBRxBuffer.getOverrunCount();
+  gUsbAudioDbg.rxUnderrunCnt = mainUSBRxBuffer.getUnderrunCount();
+  gUsbAudioDbg.fbValueQ16 = finalFbQ16;
+  gUsbAudioDbg.fbTrimQ16 = fbState.trimQ16;
 }
 
 bool handleFeatureUnitGet(uint8_t rhport,
@@ -126,6 +329,7 @@ bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
       return false;
     }
     fu.mute[channelNum] = (pBuff[0] != 0U) ? 1U : 0U;
+    updateFeatureGains();
     syncDebugMirror();
     return true;
 
@@ -135,6 +339,7 @@ bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
     }
     fu.volumeDb256[channelNum] =
         clampVolumeDb256(static_cast<int16_t>(tu_unaligned_read16(pBuff)));
+    updateFeatureGains();
     syncDebugMirror();
     return true;
 
@@ -145,9 +350,11 @@ bool handleFeatureUnitSet(tusb_control_request_t const *pRequest,
 } // namespace
 
 namespace UsbAudio {
-bool isSpeakerStreaming() { return gUsbAudioDbg.spkAlt != 0U; }
+bool isSpeakerStreaming() {
+  return spkStreaming.load(std::memory_order_acquire);
+}
 
-bool isMicStreaming() { return gUsbAudioDbg.micAlt != 0U; }
+bool isMicStreaming() { return micStreaming.load(std::memory_order_acquire); }
 
 bool isSpeakerMuted() {
   return (spkFeature.mute[0] != 0U) ||
@@ -162,6 +369,14 @@ bool isMicMuted() {
 int16_t getSpeakerVolumeDb256() { return spkFeature.volumeDb256[0]; }
 
 int16_t getMicVolumeDb256() { return micFeature.volumeDb256[0]; }
+
+float getSpeakerGainLeft() { return spkGainLeft; }
+
+float getSpeakerGainRight() { return spkGainRight; }
+
+float getMicGainLeft() { return micGainLeft; }
+
+float getMicGainRight() { return micGainRight; }
 } // namespace UsbAudio
 
 //--------------------------------------------------------------------+
@@ -176,15 +391,19 @@ void tud_mount_cb(void) {
 }
 
 void tud_umount_cb(void) {
+  stopSpeakerStream();
+  micStreaming.store(false, std::memory_order_release);
   gUsbAudioDbg.mounted = 0U;
-  gUsbAudioDbg.spkAlt = 0U;
   gUsbAudioDbg.micAlt = 0U;
   ++gUsbAudioDbg.umountCnt;
 }
 
 void tud_suspend_cb(bool remote_wakeup_en) {
   (void)remote_wakeup_en;
+  stopSpeakerStream();
+  micStreaming.store(false, std::memory_order_release);
   gUsbAudioDbg.suspended = 1U;
+  gUsbAudioDbg.micAlt = 0U;
 }
 
 void tud_resume_cb(void) { gUsbAudioDbg.suspended = 0U; }
@@ -197,8 +416,13 @@ bool tud_audio_set_itf_cb(uint8_t rhport,
 
   ++gUsbAudioDbg.setItfCnt;
   if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
-    gUsbAudioDbg.spkAlt = alt;
+    if (alt != 0U) {
+      startSpeakerStream(alt);
+    } else {
+      stopSpeakerStream();
+    }
   } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
+    micStreaming.store(alt != 0U, std::memory_order_release);
     gUsbAudioDbg.micAlt = alt;
   }
   return true;
@@ -212,8 +436,9 @@ bool tud_audio_set_itf_close_ep_cb(uint8_t rhport,
 
   ++gUsbAudioDbg.closeEpCnt;
   if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
-    gUsbAudioDbg.spkAlt = alt;
+    stopSpeakerStream();
   } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
+    micStreaming.store(false, std::memory_order_release);
     gUsbAudioDbg.micAlt = alt;
   }
   return true;
@@ -302,8 +527,87 @@ void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf,
                                   audio_feedback_params_t *feedback_param) {
   (void)func_id;
   (void)alt_itf;
-  feedback_param->method = AUDIO_FEEDBACK_METHOD_FIFO_COUNT;
+  // Manual feedback via tud_audio_fb_set(): combines TIM4 LRCLK measurement
+  // with mainUSBRxBuffer fill-level trim in tud_audio_rx_done_isr().
+  feedback_param->method = AUDIO_FEEDBACK_METHOD_DISABLED;
   feedback_param->sample_freq = currentSampleRate;
+}
+
+bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
+                           uint8_t func_id, uint8_t ep_out,
+                           uint8_t cur_alt_setting) {
+  (void)rhport;
+  (void)func_id;
+  (void)ep_out;
+
+  ++gUsbAudioDbg.rxPacketCnt;
+
+  const bool active =
+      (cur_alt_setting != 0U) && spkStreaming.load(std::memory_order_acquire);
+
+  if (n_bytes_received == 0U) {
+    ++gUsbAudioDbg.rxZlpCnt;
+    if (active) {
+      updateFeedbackOnRxPacket();
+    }
+    return true;
+  }
+
+  int16_t rxPacketBuf[MaxRxPacketSamples];
+  bool hasNonZero = false;
+
+  while (true) {
+    const uint16_t availBytes = tud_audio_available();
+    const uint16_t alignedBytes =
+        static_cast<uint16_t>(availBytes & ~(BytesPerStereoFrame - 1U));
+    if (alignedBytes == 0U) {
+      break;
+    }
+
+    const uint16_t chunkBytes =
+        (alignedBytes > sizeof(rxPacketBuf))
+            ? static_cast<uint16_t>(sizeof(rxPacketBuf))
+            : alignedBytes;
+    const uint16_t bytesRead = tud_audio_read(rxPacketBuf, chunkBytes);
+    const size_t sampleCount = bytesRead / sizeof(int16_t);
+    if (sampleCount == 0U) {
+      break;
+    }
+
+    gUsbAudioDbg.rxBytesTotal += bytesRead;
+
+    if (active) {
+      mainUSBRxBuffer.write(rxPacketBuf, sampleCount);
+      g_debug_samples_in += static_cast<uint32_t>(sampleCount);
+
+      if (!hasNonZero) {
+        for (size_t i = 0U; i < sampleCount; ++i) {
+          if (rxPacketBuf[i] != 0) {
+            hasNonZero = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Discard any unexpected sub-frame residual bytes (< 4 bytes) to preserve
+  // stereo int16 alignment across packets.
+  const uint16_t residualBytes = tud_audio_available();
+  if (residualBytes > 0U && residualBytes < BytesPerStereoFrame) {
+    uint8_t trash[BytesPerStereoFrame];
+    (void)tud_audio_read(trash, residualBytes);
+  }
+
+  if (hasNonZero) {
+    ++gUsbAudioDbg.rxNonZeroPacketCnt;
+  }
+
+  if (active) {
+    updateFeedbackOnRxPacket();
+  }
+
+  return true;
 }
 
 } // extern "C"
