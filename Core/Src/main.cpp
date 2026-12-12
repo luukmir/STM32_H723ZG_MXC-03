@@ -42,9 +42,14 @@
 /* USER CODE BEGIN PD */
 namespace IrqPriority {
 // NVIC PriorityGroup 4: 0 (highest) .. 15 (lowest)
-constexpr uint32_t AudioMainDma{1U}; // BDMA (SAI4A/B) & SAI4
-constexpr uint32_t AudioSubDma{2U};  // DMA1 (SAI1A/B)
-constexpr uint32_t UsbAudio{3U};     // OTG_HS global + EP1 IN/OUT
+// USB OTG_HS ISR is short/deterministic (~10-20 us) and must preempt the
+// heavier 1 ms audio DSP/ASRC BDMA ISR so DWC2 ISO even/odd frame scheduling
+// never slips across a SOF boundary (same lesson verified on F411 + Switch).
+// All cross-ISR buffers (mainUSBRxBuffer, mainUSBTxBuffer, AudioResampler
+// counters) are lock-free SPSC / std::atomic and remain fully safe.
+constexpr uint32_t UsbAudio{1U};     // OTG_HS global + EP1 IN/OUT
+constexpr uint32_t AudioMainDma{2U}; // BDMA (SAI4A/B) & SAI4 (DSP + ASRC)
+constexpr uint32_t AudioSubDma{3U};  // DMA1 (SAI1A/B: F411 LinkSync)
 // SysTick is configured to 10 in stm32h7xx_hal_conf.h (TICK_INT_PRIORITY)
 constexpr uint32_t UiUart{12U};      // USART3 (OLED simulator & CLI)
 constexpr uint32_t UiButton{15U};    // EXTI15_10 (USER button)

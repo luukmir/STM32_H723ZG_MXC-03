@@ -89,6 +89,15 @@ float getMicGainLeft();
 
 /** @brief Get precomputed linear gain [0.0, 1.0] for Microphone Right channel. */
 float getMicGainRight();
+
+/**
+ * @brief Consume one 1 ms stereo speaker block from mainUSBRxBuffer through the
+ * software ASRC / Feedback auto-detector (bit-exact bypass for PC/Apple hosts,
+ * 4-point Hermite ASRC for Feedback-ignoring console hosts).
+ * @param outInterleaved Destination buffer (numFrames * 2 int16 samples).
+ * @param numFrames Number of stereo frames to generate (e.g. 48).
+ */
+void processSpeakerBlock(int16_t *outInterleaved, uint32_t numFrames);
 } // namespace UsbAudio
 
 /** @brief Global diagnostic variable for STM32CubeIDE Live Expressions. */

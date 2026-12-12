@@ -39,7 +39,8 @@ void USB_HW_Init(void) {
   tud_configure(0, TUD_CFGID_DWC2, &cfg);
 
   // Set USB IRQ priority (enabled inside tusb_init() -> dcd_int_enable(0)).
-  HAL_NVIC_SetPriority(OTG_HS_IRQn, 3, 0);
+  // Keep higher priority than BDMA audio DSP/ASRC (2) so ISO framing never slips.
+  HAL_NVIC_SetPriority(OTG_HS_IRQn, 1, 0);
 }
 
 uint32_t tusb_time_millis_api(void) {
