@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 /**
@@ -19,21 +20,46 @@ template <typename T, size_t Size> class AudioRingBuffer {
 
 public:
   /** @brief Construct an empty ring buffer. */
-  AudioRingBuffer() : pWrite_(0), pRead_(0), isReady_(false) {}
+  AudioRingBuffer()
+      : pWrite_(0), pRead_(0), isReady_(false), overrunCount_(0),
+        underrunCount_(0) {}
 
   /**
-   * @brief Write samples into the ring buffer.
+   * @brief Write samples into the ring buffer with overflow protection.
    * @param input Source sample pointer.
    * @param length Number of samples to write.
+   * @return Number of samples actually written (even-aligned on partial write).
    */
-  void write(const T *input, size_t length) {
-    size_t current_write = pWrite_.load(std::memory_order_relaxed);
-
-    for (size_t i = 0; i < length; ++i) {
-      data_[(current_write + i) & (Size - 1)] = input[i];
+  size_t write(const T *input, size_t length) {
+    if (input == nullptr || length == 0U) {
+      return 0U;
     }
 
-    pWrite_.store(current_write + length, std::memory_order_release);
+    const size_t current_write = pWrite_.load(std::memory_order_relaxed);
+    const size_t current_read = pRead_.load(std::memory_order_acquire);
+    const size_t used = current_write - current_read;
+
+    if (used >= Size) {
+      overrunCount_.store(overrunCount_.load(std::memory_order_relaxed) + 1U,
+                          std::memory_order_relaxed);
+      return 0U;
+    }
+
+    const size_t free_space = Size - used;
+    size_t to_write = length;
+    if (to_write > free_space) {
+      // Preserve stereo frame (L/R pair) alignment on partial write.
+      to_write = free_space & ~static_cast<size_t>(1U);
+      overrunCount_.store(overrunCount_.load(std::memory_order_relaxed) + 1U,
+                          std::memory_order_relaxed);
+    }
+
+    for (size_t i = 0; i < to_write; ++i) {
+      data_[(current_write + i) & (Size - 1U)] = input[i];
+    }
+
+    pWrite_.store(current_write + to_write, std::memory_order_release);
+    return to_write;
   }
 
   /**
@@ -43,37 +69,48 @@ public:
    * @note Outputs zeros while the buffer is not ready or underflowed.
    */
   void read(T *output, size_t length) {
-    size_t current_read = pRead_.load(std::memory_order_relaxed);
-    size_t current_write = pWrite_.load(std::memory_order_acquire);
-    size_t available = current_write - current_read;
+    if (output == nullptr || length == 0U) {
+      return;
+    }
 
-    if (!isReady_) {
-      if (available >= (Size / 2)) {
-        isReady_ = true;
+    const size_t current_read = pRead_.load(std::memory_order_relaxed);
+    const size_t current_write = pWrite_.load(std::memory_order_acquire);
+    const size_t available = current_write - current_read;
+
+    if (!isReady_.load(std::memory_order_relaxed)) {
+      if (available >= (Size / 2U)) {
+        isReady_.store(true, std::memory_order_relaxed);
+      } else {
+        std::memset(output, 0, length * sizeof(T));
+        return;
       }
     }
 
-    if (isReady_) {
-      if (available >= length) {
-        for (size_t i = 0; i < length; ++i) {
-          output[i] = data_[(current_read + i) & (Size - 1)];
-        }
-        pRead_.store(current_read + length, std::memory_order_release);
-      } else {
-        std::memset(output, 0, length * sizeof(T));
-        pRead_.store(current_write, std::memory_order_release);
-        isReady_ = false;
+    if (available >= length) {
+      for (size_t i = 0; i < length; ++i) {
+        output[i] = data_[(current_read + i) & (Size - 1U)];
       }
+      pRead_.store(current_read + length, std::memory_order_release);
     } else {
       std::memset(output, 0, length * sizeof(T));
+      pRead_.store(current_write, std::memory_order_release);
+      isReady_.store(false, std::memory_order_relaxed);
+      underrunCount_.store(underrunCount_.load(std::memory_order_relaxed) + 1U,
+                           std::memory_order_relaxed);
     }
   }
 
   /** @brief Reset read/write pointers and ready state. */
   void reset() {
-    pWrite_.store(0, std::memory_order_release);
-    pRead_.store(0, std::memory_order_release);
-    isReady_ = false;
+    pWrite_.store(0U, std::memory_order_release);
+    pRead_.store(0U, std::memory_order_release);
+    isReady_.store(false, std::memory_order_release);
+  }
+
+  /** @brief Clear overrun and underrun diagnostic counters. */
+  void clearStats() {
+    overrunCount_.store(0U, std::memory_order_relaxed);
+    underrunCount_.store(0U, std::memory_order_relaxed);
   }
 
   /**
@@ -81,25 +118,38 @@ public:
    * @return Available sample count.
    */
   size_t getAvailableSamples() const {
-    return pWrite_.load(std::memory_order_acquire) -
-           pRead_.load(std::memory_order_relaxed);
+    const size_t current_write = pWrite_.load(std::memory_order_acquire);
+    const size_t current_read = pRead_.load(std::memory_order_acquire);
+    return current_write - current_read;
   }
 
   /**
    * @brief Get number of currently available stereo frames.
    * @return Available frame count.
    */
-  size_t getAvailableFrames() const { return getAvailableSamples() / 2; }
+  size_t getAvailableFrames() const { return getAvailableSamples() / 2U; }
 
   /**
    * @brief Query whether buffer has reached ready threshold.
    * @return true if ready, false otherwise.
    */
-  bool getIsReady() const { return isReady_; }
+  bool getIsReady() const { return isReady_.load(std::memory_order_relaxed); }
+
+  /** @brief Get cumulative write overrun count. */
+  uint32_t getOverrunCount() const {
+    return overrunCount_.load(std::memory_order_relaxed);
+  }
+
+  /** @brief Get cumulative read underrun count. */
+  uint32_t getUnderrunCount() const {
+    return underrunCount_.load(std::memory_order_relaxed);
+  }
 
 private:
   std::array<T, Size> data_;
   std::atomic<size_t> pWrite_{};
   std::atomic<size_t> pRead_{};
   std::atomic<bool> isReady_{};
+  std::atomic<uint32_t> overrunCount_{};
+  std::atomic<uint32_t> underrunCount_{};
 };

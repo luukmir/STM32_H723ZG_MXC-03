@@ -315,7 +315,7 @@ void HAL_SAI_MspInit(SAI_HandleTypeDef* hsai)
        __HAL_RCC_SAI4_CLK_ENABLE();
 
     /* Peripheral interrupt init*/
-    HAL_NVIC_SetPriority(SAI4_IRQn, 0, 0);
+    HAL_NVIC_SetPriority(SAI4_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(SAI4_IRQn);
     }
     SAI4_client ++;
@@ -364,7 +364,7 @@ void HAL_SAI_MspInit(SAI_HandleTypeDef* hsai)
        __HAL_RCC_SAI4_CLK_ENABLE();
 
       /* Peripheral interrupt init*/
-      HAL_NVIC_SetPriority(SAI4_IRQn, 0, 0);
+      HAL_NVIC_SetPriority(SAI4_IRQn, 1, 0);
       HAL_NVIC_EnableIRQ(SAI4_IRQn);
       }
     SAI4_client ++;

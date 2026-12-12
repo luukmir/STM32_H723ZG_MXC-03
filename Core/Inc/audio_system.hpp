@@ -24,8 +24,23 @@ namespace Convert {
 constexpr float32_t Int16ToFloat{1.0f / 32768.0f};
 /** @brief Convert int32 PCM sample to float in [-1.0, 1.0). */
 constexpr float32_t Int32ToFloat{1.0f / 2147483648.0f};
-/** @brief Convert float in [-1.0, 1.0) to int32 PCM scale. */
-constexpr float32_t FloatToInt32{2147483647.0f};
+/** @brief Convert float in [-1.0, 1.0] to int32 PCM scale (max float32 < 2^31). */
+constexpr float32_t FloatToInt32{2147483520.0f};
+
+/**
+ * @brief Clamp a normalized audio sample to [-1.0, 1.0] with NaN protection.
+ * @param sample Input audio sample.
+ * @return Clamped sample in [-1.0, 1.0], or 0.0f if NaN.
+ */
+inline float32_t clampSample(float32_t sample) {
+  if (sample > 1.0f) {
+    return 1.0f;
+  }
+  if (sample < -1.0f) {
+    return -1.0f;
+  }
+  return (sample == sample) ? sample : 0.0f;
+}
 } // namespace Convert
 } // namespace Audio
 

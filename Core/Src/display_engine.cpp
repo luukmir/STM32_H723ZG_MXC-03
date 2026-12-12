@@ -7,6 +7,7 @@
 #include "display_engine.hpp"
 #include "font5x7_ascii.hpp"
 #include "stm32h7xx_nucleo.h"
+#include <algorithm>
 
 // External UART handle from BSP
 extern UART_HandleTypeDef hcom_uart[];
@@ -16,6 +17,43 @@ namespace Display {
 // Display State (Definition)
 // ========================================================================
 std::array<uint8_t, VramSize> vram{};
+
+namespace {
+constexpr uint8_t SyncHeader0{0xFFU};
+constexpr uint8_t SyncHeader1{0xAAU};
+constexpr size_t TxFrameSize{2U + VramSize};
+
+std::array<uint8_t, TxFrameSize> txFrameBuffer{};
+volatile bool txInProgress{false};
+volatile bool pendingRefresh{false};
+
+void startNonBlockingTransfer() {
+  UART_HandleTypeDef &uart = hcom_uart[COM1];
+  if (uart.Instance == nullptr) {
+    pendingRefresh = true;
+    return;
+  }
+
+  if (txInProgress) {
+    pendingRefresh = true;
+    return;
+  }
+
+  txFrameBuffer[0] = SyncHeader0;
+  txFrameBuffer[1] = SyncHeader1;
+  std::copy(vram.begin(), vram.end(), txFrameBuffer.begin() + 2);
+
+  pendingRefresh = false;
+  txInProgress = true;
+
+  if (HAL_UART_Transmit_IT(&uart, txFrameBuffer.data(),
+                           static_cast<uint16_t>(txFrameBuffer.size())) !=
+      HAL_OK) {
+    txInProgress = false;
+    pendingRefresh = true;
+  }
+}
+} // namespace
 
 // ========================================================================
 // Graphics Implementation
@@ -64,9 +102,24 @@ void drawString(int x, int y, const char *str) {
   }
 }
 
-void updateDisplay() {
-  uint8_t header[2] = {0xFF, 0xAA};
-  HAL_UART_Transmit(&hcom_uart[COM1], header, 2, 10);
-  HAL_UART_Transmit(&hcom_uart[COM1], vram.data(), vram.size(), 1000);
+void updateDisplay() { startNonBlockingTransfer(); }
+
+void processPendingTx() {
+  if (pendingRefresh && !txInProgress) {
+    startNonBlockingTransfer();
+  }
+}
+
+void onUartTxComplete(UART_HandleTypeDef *huart) {
+  if (huart == &hcom_uart[COM1]) {
+    txInProgress = false;
+  }
+}
+
+void onUartError(UART_HandleTypeDef *huart) {
+  if (huart == &hcom_uart[COM1]) {
+    txInProgress = false;
+    pendingRefresh = true;
+  }
 }
 } // namespace Display

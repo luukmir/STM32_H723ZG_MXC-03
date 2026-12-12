@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "audio_system.hpp"
+#include "display_engine.hpp"
 #include "effects_chain.hpp"
 #include "ui_controller.hpp"
 #include "ui_input_manager.hpp"
@@ -43,6 +44,16 @@ constexpr uint32_t StableBlocksRequired{8};
 constexpr uint32_t LockCheckWords{32};
 constexpr uint32_t FrontUsbFadeInFrames{AudioConfig::SampleRate / 50U};
 }
+
+namespace IrqPriority {
+// NVIC PriorityGroup 4: 0 (highest) .. 15 (lowest)
+constexpr uint32_t AudioMainDma{1U}; // BDMA (SAI4A/B) & SAI4
+constexpr uint32_t AudioSubDma{2U};  // DMA1 (SAI1A/B)
+constexpr uint32_t UsbAudio{3U};     // OTG_HS global + EP1 IN/OUT
+// SysTick is configured to 10 in stm32h7xx_hal_conf.h (TICK_INT_PRIORITY)
+constexpr uint32_t UiUart{12U};      // USART3 (OLED simulator & CLI)
+constexpr uint32_t UiButton{15U};    // EXTI15_10 (USER button)
+} // namespace IrqPriority
 
 /* USER CODE END PD */
 
@@ -100,6 +111,24 @@ static void MX_TIM4_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void configureInterruptPriorities() {
+  HAL_NVIC_SetPriority(BDMA_Channel0_IRQn, IrqPriority::AudioMainDma, 0);
+  HAL_NVIC_SetPriority(BDMA_Channel1_IRQn, IrqPriority::AudioMainDma, 0);
+  HAL_NVIC_SetPriority(SAI4_IRQn, IrqPriority::AudioMainDma, 0);
+
+  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, IrqPriority::AudioSubDma, 0);
+  HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, IrqPriority::AudioSubDma, 0);
+
+  HAL_NVIC_SetPriority(OTG_HS_IRQn, IrqPriority::UsbAudio, 0);
+  HAL_NVIC_SetPriority(OTG_HS_EP1_OUT_IRQn, IrqPriority::UsbAudio, 0);
+  HAL_NVIC_SetPriority(OTG_HS_EP1_IN_IRQn, IrqPriority::UsbAudio, 0);
+
+  HAL_NVIC_SetPriority(USART3_IRQn, IrqPriority::UiUart, 0);
+  HAL_NVIC_EnableIRQ(USART3_IRQn);
+
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, IrqPriority::UiButton, 0);
+}
+
 static void setH723Ready(bool active) {
   HAL_GPIO_WritePin(H723_READY_OUT_GPIO_Port, H723_READY_OUT_Pin,
                     active ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -306,8 +335,7 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  HAL_NVIC_SetPriority(USART3_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(USART3_IRQn);
+  configureInterruptPriorities();
   UiInput::initialize(htim3, hcom_uart[COM1]);
   gF411ReadyWasAsserted = isF411ReadyAsserted() ? 1U : 0U;
 
@@ -633,10 +661,10 @@ static void MX_BDMA_Init(void)
 
   /* DMA interrupt init */
   /* BDMA_Channel0_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(BDMA_Channel0_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(BDMA_Channel0_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(BDMA_Channel0_IRQn);
   /* BDMA_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(BDMA_Channel1_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(BDMA_Channel1_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(BDMA_Channel1_IRQn);
 
 }
@@ -652,10 +680,10 @@ static void MX_DMA_Init(void)
 
   /* DMA interrupt init */
   /* DMA1_Stream0_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream0_IRQn);
   /* DMA1_Stream1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream1_IRQn);
 
 }
@@ -819,14 +847,15 @@ static void mixRearUSBAudio(uint32_t start, uint32_t numFrames) {
 
 static void processOutput(uint32_t start, uint32_t numFrames) {
   for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
+    const float32_t leftOut{
+        Audio::Convert::clampSample(Mixer::chLeft[j] * Mixer::param.gainMaster)};
+    const float32_t rightOut{
+        Audio::Convert::clampSample(Mixer::chRight[j] * Mixer::param.gainMaster)};
+
     monitorTxBuffer[i] =
-        __SSAT(static_cast<int32_t>(Mixer::chLeft[j] * Mixer::param.gainMaster *
-                                    Audio::Convert::FloatToInt32),
-               32);
-    monitorTxBuffer[i + 1] = __SSAT(
-        static_cast<int32_t>(Mixer::chRight[j] * Mixer::param.gainMaster *
-                             Audio::Convert::FloatToInt32),
-        32);
+        static_cast<int32_t>(leftOut * Audio::Convert::FloatToInt32);
+    monitorTxBuffer[i + 1] =
+        static_cast<int32_t>(rightOut * Audio::Convert::FloatToInt32);
   }
 }
 
@@ -866,6 +895,14 @@ void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef *hsai) {
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
   UiInput::onUartRxComplete(huart);
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
+  Display::onUartTxComplete(huart);
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+  Display::onUartError(huart);
 }
 
 void BSP_PB_Callback(Button_TypeDef Button) {

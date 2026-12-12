@@ -1,5 +1,6 @@
 #include "ui_input_manager.hpp"
 
+#include "display_engine.hpp"
 #include "ui_controller.hpp"
 
 namespace {
@@ -97,6 +98,7 @@ void processLoop() {
   processEncoder(uiInputState);
   processUserButton(uiInputState);
   renderIfNeeded();
+  Display::processPendingTx();
 }
 
 void onUartRxComplete(UART_HandleTypeDef *huart) {
