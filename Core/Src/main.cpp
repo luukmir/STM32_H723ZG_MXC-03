@@ -18,7 +18,6 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -27,8 +26,10 @@
 #include "display_engine.hpp"
 #include "effects_chain.hpp"
 #include "link_sync.hpp"
+#include "tusb.h"
 #include "ui_controller.hpp"
 #include "ui_input_manager.hpp"
+#include "usb_hw.h"
 
 /* USER CODE END Includes */
 
@@ -155,11 +156,14 @@ int main(void)
   MX_DMA_Init();
   MX_BDMA_Init();
   MX_TIM3_Init();
-  MX_USB_DEVICE_Init();
   MX_SAI1_Init();
   MX_SAI4_Init();
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+  USB_HW_Init();
+  if (!tusb_init()) {
+    Error_Handler();
+  }
   auto *pMonitorTx{reinterpret_cast<uint8_t *>(monitorTxBuffer.data())};
   auto *pADCRx{reinterpret_cast<uint8_t *>(ADCRxBuffer.data())};
   auto *pFrontUSBRx{reinterpret_cast<uint8_t *>(frontUSBRxBuffer.data())};
@@ -222,6 +226,7 @@ int main(void)
   LinkSync::syncInitialReadyState();
 
   while (1) {
+    tud_task();
     LinkSync::pollDisconnect();
     UiInput::processLoop();
     /* USER CODE END WHILE */
@@ -302,14 +307,31 @@ void PeriphCommonClock_Config(void)
   */
   PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SAI4A|RCC_PERIPHCLK_SAI4B
                               |RCC_PERIPHCLK_SAI1;
+  //--------------------------------------------------------------------------
+  // PLL3 SAI Audio Clock Configuration (Target: MCLK = 12.288 MHz -> Fs = 48.000 kHz)
+  //
+  // [PRODUCTION - Accurate 8.000000 MHz external crystal / TCXO]
+  //   Revert to these exact nominal values on the production PCB:
+  //     PLL3M     = 5
+  //     PLL3N     = 192
+  //     PLL3P     = 25
+  //     PLL3FRACN = 0
+  //   (8.000 MHz / 5 * 192 / 25 = 12.288000 MHz -> /256 = 48.000000 kHz)
+  //
+  // [TEMPORARY - NUCLEO-H723ZG dev board calibration]
+  //   ST-LINK MCO HSE on this Nucleo board runs ~+0.649% fast (measured Fs =
+  //   48,311.58 Hz via TIM4 against USB 1 ms SOF with nominal PLL3N=192, FRACN=0).
+  //   Trimmed fractional multiplier: 192 * (48000 / 48311.58) = 190.76172
+  //     -> PLL3N = 190, PLL3FRACN = round(0.76172 * 8192) = 6240
+  //--------------------------------------------------------------------------
   PeriphClkInitStruct.PLL3.PLL3M = 5;
-  PeriphClkInitStruct.PLL3.PLL3N = 192;
+  PeriphClkInitStruct.PLL3.PLL3N = 190;
   PeriphClkInitStruct.PLL3.PLL3P = 25;
   PeriphClkInitStruct.PLL3.PLL3Q = 2;
   PeriphClkInitStruct.PLL3.PLL3R = 2;
   PeriphClkInitStruct.PLL3.PLL3RGE = RCC_PLL3VCIRANGE_0;
   PeriphClkInitStruct.PLL3.PLL3VCOSEL = RCC_PLL3VCOMEDIUM;
-  PeriphClkInitStruct.PLL3.PLL3FRACN = 0;
+  PeriphClkInitStruct.PLL3.PLL3FRACN = 6240;
   PeriphClkInitStruct.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLL3;
   PeriphClkInitStruct.Sai4AClockSelection = RCC_SAI4ACLKSOURCE_PLL3;
   PeriphClkInitStruct.Sai4BClockSelection = RCC_SAI4BCLKSOURCE_PLL3;
@@ -600,15 +622,6 @@ static void MX_GPIO_Init(void)
 // --- Hardware / HAL Callbacks (C Linkage) ---
 // These functions must use C linkage to be visible to the STM32 HAL drivers.
 extern "C" {
-void mainUSBRxBufferReset() { mainUSBRxBuffer.reset(); }
-void mainUSBRxBufferWrite(int16_t *data, uint32_t length) {
-  mainUSBRxBuffer.write(data, length);
-}
-
-int32_t mainUSBRxBufferGetAvailableFrames(void) {
-  return (int32_t)mainUSBRxBuffer.getAvailableFrames();
-}
-
 void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai == &hsai_BlockA1) {
     LinkSync::onFrontUsbBlockReceived(0U);

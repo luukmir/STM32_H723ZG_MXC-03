@@ -7,19 +7,14 @@
 #include "audio_system.hpp"
 #include "effects_chain.hpp"
 #include "link_sync.hpp"
-#include <algorithm>
+#include "usb_audio_app.hpp"
 #include <array>
-
-// C-linkage diagnostic counters referenced by usbd_audio.c / usbd_audio_if.c.
-extern "C" {
-volatile uint32_t g_debug_samples_in = 0U;
-volatile uint32_t g_debug_samples_out = 0U;
-volatile uint32_t g_debug_dma_half_callbacks = 0U;
-volatile uint32_t g_debug_dma_full_callbacks = 0U;
-}
+#include <atomic>
 
 namespace AudioPipeline {
 namespace {
+std::atomic<RecordSource> currentRecordSource{RecordSource::AdcPostFx};
+
 void processADCMonoLeftChannelInput(uint32_t start, uint32_t numFrames) {
   for (uint32_t i = start, j = 0U; j < numFrames; ++j, i += 2U) {
     const float32_t leftSample{static_cast<float32_t>(ADCRxBuffer[i]) *
@@ -39,19 +34,31 @@ void processADCMonoRightChannelInput(uint32_t start, uint32_t numFrames) {
 }
 
 void mixMainUSBAudio(uint32_t numFrames, uint32_t numSamples) {
+  if (!UsbAudio::isSpeakerStreaming()) {
+    return;
+  }
+
   static std::array<int16_t, AudioConfig::FramesPerBlock * 2U> usbTemp{};
 
-  std::fill(usbTemp.begin(), usbTemp.end(), 0);
+  // Always drain the ring buffer while streaming (even if muted) so feedback
+  // stays locked and the buffer never overruns.
   mainUSBRxBuffer.read(usbTemp.data(), numSamples);
-  g_debug_samples_out += numSamples;
+
+  const float32_t gainLeft{Mixer::param.gainMainUSB *
+                           UsbAudio::getSpeakerGainLeft()};
+  const float32_t gainRight{Mixer::param.gainMainUSB *
+                            UsbAudio::getSpeakerGainRight()};
+  if (gainLeft == 0.0f && gainRight == 0.0f) {
+    return;
+  }
 
   for (uint32_t j = 0U; j < numFrames; ++j) {
     const float32_t usbLeft{static_cast<float32_t>(usbTemp[j * 2U]) *
                             Audio::Convert::Int16ToFloat};
     const float32_t usbRight{static_cast<float32_t>(usbTemp[j * 2U + 1U]) *
                              Audio::Convert::Int16ToFloat};
-    Mixer::chLeft[j] += usbLeft * Mixer::param.gainMainUSB;
-    Mixer::chRight[j] += usbRight * Mixer::param.gainMainUSB;
+    Mixer::chLeft[j] += usbLeft * gainLeft;
+    Mixer::chRight[j] += usbRight * gainRight;
   }
 }
 
@@ -91,6 +98,31 @@ void mixRearUSBAudio(uint32_t start, uint32_t numFrames) {
   }
 }
 
+void captureMainUSBAudio(uint32_t numFrames, float32_t masterScale) {
+  if (!UsbAudio::isMicStreaming()) {
+    return;
+  }
+
+  static std::array<int16_t, AudioConfig::FramesPerBlock * 2U> usbTxTemp{};
+
+  const float32_t gainLeft{masterScale * UsbAudio::getMicGainLeft()};
+  const float32_t gainRight{masterScale * UsbAudio::getMicGainRight()};
+
+  for (uint32_t j = 0U; j < numFrames; ++j) {
+    const float32_t leftSample{
+        Audio::Convert::clampSample(Mixer::chLeft[j] * gainLeft)};
+    const float32_t rightSample{
+        Audio::Convert::clampSample(Mixer::chRight[j] * gainRight)};
+
+    usbTxTemp[j * 2U] =
+        static_cast<int16_t>(leftSample * Audio::Convert::FloatToInt16);
+    usbTxTemp[j * 2U + 1U] =
+        static_cast<int16_t>(rightSample * Audio::Convert::FloatToInt16);
+  }
+
+  mainUSBTxBuffer.write(usbTxTemp.data(), numFrames * 2U);
+}
+
 void processOutput(uint32_t start, uint32_t numFrames) {
   for (uint32_t i = start, j = 0U; j < numFrames; ++j, i += 2U) {
     const float32_t leftOut{
@@ -108,24 +140,39 @@ void processOutput(uint32_t start, uint32_t numFrames) {
 void processBlock(uint32_t start, uint32_t end) {
   const uint32_t numSamples{end - start};
   const uint32_t numFrames{numSamples / 2U};
+  const RecordSource recSrc{
+      currentRecordSource.load(std::memory_order_relaxed)};
 
   processADCMonoLeftChannelInput(start, numFrames);
   processADCMonoRightChannelInput(start, numFrames);
   FX::processChain(Mixer::chLeft.data(), Mixer::chRight.data(), numFrames);
+  if (recSrc == RecordSource::AdcPostFx) {
+    captureMainUSBAudio(numFrames, 1.0f);
+  }
   mixMainUSBAudio(numFrames, numSamples);
   mixFrontUSBAudio(start, numFrames);
   mixRearUSBAudio(start, numFrames);
+  if (recSrc == RecordSource::MasterLoopback) {
+    captureMainUSBAudio(numFrames, Mixer::param.gainMaster);
+  }
   processOutput(start, numFrames);
 }
 } // namespace
 
 void onMainAdcHalfComplete() {
-  ++g_debug_dma_half_callbacks;
   processBlock(0U, AudioConfig::DMABufferSize / 2U);
 }
 
 void onMainAdcFullComplete() {
-  ++g_debug_dma_full_callbacks;
   processBlock(AudioConfig::DMABufferSize / 2U, AudioConfig::DMABufferSize);
+}
+
+void setRecordSource(RecordSource source) {
+  currentRecordSource.store(source, std::memory_order_relaxed);
+  gUsbAudioDbg.recordSource = static_cast<uint8_t>(source);
+}
+
+RecordSource getRecordSource() {
+  return currentRecordSource.load(std::memory_order_relaxed);
 }
 } // namespace AudioPipeline
