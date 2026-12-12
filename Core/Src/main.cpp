@@ -307,14 +307,31 @@ void PeriphCommonClock_Config(void)
   */
   PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SAI4A|RCC_PERIPHCLK_SAI4B
                               |RCC_PERIPHCLK_SAI1;
+  //--------------------------------------------------------------------------
+  // PLL3 SAI Audio Clock Configuration (Target: MCLK = 12.288 MHz -> Fs = 48.000 kHz)
+  //
+  // [PRODUCTION - Accurate 8.000000 MHz external crystal / TCXO]
+  //   Revert to these exact nominal values on the production PCB:
+  //     PLL3M     = 5
+  //     PLL3N     = 192
+  //     PLL3P     = 25
+  //     PLL3FRACN = 0
+  //   (8.000 MHz / 5 * 192 / 25 = 12.288000 MHz -> /256 = 48.000000 kHz)
+  //
+  // [TEMPORARY - NUCLEO-H723ZG dev board calibration]
+  //   ST-LINK MCO HSE on this Nucleo board runs ~+0.649% fast (measured Fs =
+  //   48,311.58 Hz via TIM4 against USB 1 ms SOF with nominal PLL3N=192, FRACN=0).
+  //   Trimmed fractional multiplier: 192 * (48000 / 48311.58) = 190.76172
+  //     -> PLL3N = 190, PLL3FRACN = round(0.76172 * 8192) = 6240
+  //--------------------------------------------------------------------------
   PeriphClkInitStruct.PLL3.PLL3M = 5;
-  PeriphClkInitStruct.PLL3.PLL3N = 192;
+  PeriphClkInitStruct.PLL3.PLL3N = 190;
   PeriphClkInitStruct.PLL3.PLL3P = 25;
   PeriphClkInitStruct.PLL3.PLL3Q = 2;
   PeriphClkInitStruct.PLL3.PLL3R = 2;
   PeriphClkInitStruct.PLL3.PLL3RGE = RCC_PLL3VCIRANGE_0;
   PeriphClkInitStruct.PLL3.PLL3VCOSEL = RCC_PLL3VCOMEDIUM;
-  PeriphClkInitStruct.PLL3.PLL3FRACN = 0;
+  PeriphClkInitStruct.PLL3.PLL3FRACN = 6240;
   PeriphClkInitStruct.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLL3;
   PeriphClkInitStruct.Sai4AClockSelection = RCC_SAI4ACLKSOURCE_PLL3;
   PeriphClkInitStruct.Sai4BClockSelection = RCC_SAI4BCLKSOURCE_PLL3;

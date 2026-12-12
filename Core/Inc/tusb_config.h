@@ -60,9 +60,12 @@ extern "C" {
 // At least 4x max packet size for FIFO-based feedback / jitter absorption (784 B).
 #define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ           (4 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX)
 
-// Microphone (IN) with Flow Control
+// Microphone (IN)
+// Disable TinyUSB's built-in EP IN flow control (its ctrl_blackout=10 limits
+// 48 kHz rate adjustment to +/-0.19%) and instead drive exact 47/48/49-frame
+// packets from mainUSBTxBuffer inside tud_audio_tx_done_isr() (+/-2.08% range).
 #define CFG_TUD_AUDIO_ENABLE_EP_IN                      1
-#define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL                1
+#define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL                0
 #define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX \
   TUD_AUDIO_EP_SIZE(false, MXC_USB_AUDIO_SAMPLE_RATE, \
                     MXC_USB_AUDIO_BYTES_PER_SAMPLE_TX, \

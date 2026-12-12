@@ -1,7 +1,7 @@
 /**
  * @file usb_audio_app.cpp
  * @brief TinyUSB UAC 1.0 Full-Duplex control callbacks, speaker playback path,
- * and explicit feedback synchronization (Step 3).
+ * explicit feedback synchronization, and microphone recording path (Step 4).
  */
 
 #include "usb_audio_app.hpp"
@@ -25,6 +25,13 @@ constexpr uint32_t BytesPerStereoFrame{MXC_USB_AUDIO_N_CHANNELS_RX *
                                        MXC_USB_AUDIO_BYTES_PER_SAMPLE_RX};
 constexpr size_t MaxRxPacketSamples{CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX /
                                     sizeof(int16_t)};
+constexpr uint32_t TxNominalFrames{MXC_USB_AUDIO_SAMPLE_RATE / 1000U}; // 48
+constexpr uint32_t TxMinFrames{TxNominalFrames - 1U};                  // 47
+constexpr uint32_t TxMaxFrames{TxNominalFrames + 1U};                  // 49
+constexpr size_t MaxTxPacketSamples{TxMaxFrames * MXC_USB_AUDIO_N_CHANNELS_TX};
+constexpr int32_t TxTargetFrames{
+    static_cast<int32_t>(AudioConfig::USBRingBufferSize / 4U)}; // 512 frames
+constexpr int32_t TxHysteresisFrames{8};
 
 // Explicit feedback constants (16.16 fixed-point; TinyUSB converts to 10.14
 // 3-byte format automatically for UAC 1.0 Full-Speed).
@@ -180,6 +187,33 @@ void startSpeakerStream(uint8_t alt) {
   gUsbAudioDbg.rxUnderrunCnt = 0U;
 
   spkStreaming.store(true, std::memory_order_release);
+}
+
+void stopMicStream() {
+  // Disable streaming flag first so Priority-1 BDMA ISR stops writing to
+  // mainUSBTxBuffer before we reset its indices from Thread mode.
+  micStreaming.store(false, std::memory_order_release);
+  __DMB();
+  mainUSBTxBuffer.reset();
+
+  gUsbAudioDbg.micAlt = 0U;
+  gUsbAudioDbg.txAvailFrames = 0U;
+  gUsbAudioDbg.txLastPacketBytes = 0U;
+}
+
+void startMicStream(uint8_t alt) {
+  micStreaming.store(false, std::memory_order_release);
+  __DMB();
+  mainUSBTxBuffer.reset();
+  mainUSBTxBuffer.clearStats();
+
+  gUsbAudioDbg.micAlt = alt;
+  gUsbAudioDbg.txAvailFrames = 0U;
+  gUsbAudioDbg.txOverrunCnt = 0U;
+  gUsbAudioDbg.txUnderrunCnt = 0U;
+  gUsbAudioDbg.txLastPacketBytes = 0U;
+
+  micStreaming.store(true, std::memory_order_release);
 }
 
 uint32_t clampFeedbackQ16(int32_t fbQ16) {
@@ -392,18 +426,16 @@ void tud_mount_cb(void) {
 
 void tud_umount_cb(void) {
   stopSpeakerStream();
-  micStreaming.store(false, std::memory_order_release);
+  stopMicStream();
   gUsbAudioDbg.mounted = 0U;
-  gUsbAudioDbg.micAlt = 0U;
   ++gUsbAudioDbg.umountCnt;
 }
 
 void tud_suspend_cb(bool remote_wakeup_en) {
   (void)remote_wakeup_en;
   stopSpeakerStream();
-  micStreaming.store(false, std::memory_order_release);
+  stopMicStream();
   gUsbAudioDbg.suspended = 1U;
-  gUsbAudioDbg.micAlt = 0U;
 }
 
 void tud_resume_cb(void) { gUsbAudioDbg.suspended = 0U; }
@@ -422,8 +454,11 @@ bool tud_audio_set_itf_cb(uint8_t rhport,
       stopSpeakerStream();
     }
   } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
-    micStreaming.store(alt != 0U, std::memory_order_release);
-    gUsbAudioDbg.micAlt = alt;
+    if (alt != 0U) {
+      startMicStream(alt);
+    } else {
+      stopMicStream();
+    }
   }
   return true;
 }
@@ -432,14 +467,13 @@ bool tud_audio_set_itf_close_ep_cb(uint8_t rhport,
                                    tusb_control_request_t const *p_request) {
   (void)rhport;
   const uint8_t itf = tu_u16_low(p_request->wIndex);
-  const uint8_t alt = tu_u16_low(p_request->wValue);
+  (void)tu_u16_low(p_request->wValue);
 
   ++gUsbAudioDbg.closeEpCnt;
   if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
     stopSpeakerStream();
   } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
-    micStreaming.store(false, std::memory_order_release);
-    gUsbAudioDbg.micAlt = alt;
+    stopMicStream();
   }
   return true;
 }
@@ -606,6 +640,74 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
   if (active) {
     updateFeedbackOnRxPacket();
   }
+
+  return true;
+}
+
+bool tud_audio_tx_done_isr(uint8_t rhport, uint16_t n_bytes_sent,
+                           uint8_t func_id, uint8_t ep_in,
+                           uint8_t cur_alt_setting) {
+  (void)rhport;
+  (void)func_id;
+  (void)ep_in;
+
+  ++gUsbAudioDbg.txPacketCnt;
+  gUsbAudioDbg.txBytesTotal += n_bytes_sent;
+
+  if (cur_alt_setting == 0U || !micStreaming.load(std::memory_order_acquire)) {
+    return true;
+  }
+
+  // Keep at most 1 queued next packet behind the transfer currently being
+  // loaded into DWC2 TXFIFO so ep_in_ff never builds up latency.
+  tu_fifo_t *epInFf = tud_audio_get_ep_in_ff();
+  if (epInFf == nullptr ||
+      tu_fifo_count(epInFf) > CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX) {
+    return true;
+  }
+
+  // Choose 47 / 48 / 49 stereo frames based on mainUSBTxBuffer fill level
+  // around 512 frames (~10.7 ms). Supports up to +/-2.08% clock offset.
+  uint32_t framesToSend = TxNominalFrames;
+  const size_t availBefore = mainUSBTxBuffer.getAvailableFrames();
+  if (mainUSBTxBuffer.getIsReady()) {
+    const int32_t errFrames =
+        static_cast<int32_t>(availBefore) - TxTargetFrames;
+    if (errFrames > TxHysteresisFrames) {
+      framesToSend = TxMaxFrames; // 49 frames (196 B)
+    } else if (errFrames < -TxHysteresisFrames) {
+      framesToSend = TxMinFrames; // 47 frames (188 B)
+    }
+  }
+
+  const size_t sampleCount = framesToSend * MXC_USB_AUDIO_N_CHANNELS_TX;
+  const uint16_t packetBytes =
+      static_cast<uint16_t>(sampleCount * sizeof(int16_t));
+
+  if (tu_fifo_remaining(epInFf) < packetBytes) {
+    return true;
+  }
+
+  int16_t txPacketBuf[MaxTxPacketSamples];
+  mainUSBTxBuffer.read(txPacketBuf, sampleCount);
+  (void)tud_audio_write(txPacketBuf, packetBytes);
+
+  bool hasNonZero = false;
+  for (size_t i = 0U; i < sampleCount; ++i) {
+    if (txPacketBuf[i] != 0) {
+      hasNonZero = true;
+      break;
+    }
+  }
+  if (hasNonZero) {
+    ++gUsbAudioDbg.txNonZeroPacketCnt;
+  }
+
+  gUsbAudioDbg.txLastPacketBytes = packetBytes;
+  gUsbAudioDbg.txAvailFrames =
+      static_cast<uint32_t>(mainUSBTxBuffer.getAvailableFrames());
+  gUsbAudioDbg.txOverrunCnt = mainUSBTxBuffer.getOverrunCount();
+  gUsbAudioDbg.txUnderrunCnt = mainUSBTxBuffer.getUnderrunCount();
 
   return true;
 }

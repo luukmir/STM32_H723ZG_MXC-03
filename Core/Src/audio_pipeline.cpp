@@ -9,6 +9,7 @@
 #include "link_sync.hpp"
 #include "usb_audio_app.hpp"
 #include <array>
+#include <atomic>
 
 // C-linkage diagnostic counters referenced by usbd_audio.c / usbd_audio_if.c.
 extern "C" {
@@ -20,6 +21,8 @@ volatile uint32_t g_debug_dma_full_callbacks = 0U;
 
 namespace AudioPipeline {
 namespace {
+std::atomic<RecordSource> currentRecordSource{RecordSource::AdcPostFx};
+
 void processADCMonoLeftChannelInput(uint32_t start, uint32_t numFrames) {
   for (uint32_t i = start, j = 0U; j < numFrames; ++j, i += 2U) {
     const float32_t leftSample{static_cast<float32_t>(ADCRxBuffer[i]) *
@@ -104,6 +107,31 @@ void mixRearUSBAudio(uint32_t start, uint32_t numFrames) {
   }
 }
 
+void captureMainUSBAudio(uint32_t numFrames, float32_t masterScale) {
+  if (!UsbAudio::isMicStreaming()) {
+    return;
+  }
+
+  static std::array<int16_t, AudioConfig::FramesPerBlock * 2U> usbTxTemp{};
+
+  const float32_t gainLeft{masterScale * UsbAudio::getMicGainLeft()};
+  const float32_t gainRight{masterScale * UsbAudio::getMicGainRight()};
+
+  for (uint32_t j = 0U; j < numFrames; ++j) {
+    const float32_t leftSample{
+        Audio::Convert::clampSample(Mixer::chLeft[j] * gainLeft)};
+    const float32_t rightSample{
+        Audio::Convert::clampSample(Mixer::chRight[j] * gainRight)};
+
+    usbTxTemp[j * 2U] =
+        static_cast<int16_t>(leftSample * Audio::Convert::FloatToInt16);
+    usbTxTemp[j * 2U + 1U] =
+        static_cast<int16_t>(rightSample * Audio::Convert::FloatToInt16);
+  }
+
+  mainUSBTxBuffer.write(usbTxTemp.data(), numFrames * 2U);
+}
+
 void processOutput(uint32_t start, uint32_t numFrames) {
   for (uint32_t i = start, j = 0U; j < numFrames; ++j, i += 2U) {
     const float32_t leftOut{
@@ -121,13 +149,21 @@ void processOutput(uint32_t start, uint32_t numFrames) {
 void processBlock(uint32_t start, uint32_t end) {
   const uint32_t numSamples{end - start};
   const uint32_t numFrames{numSamples / 2U};
+  const RecordSource recSrc{
+      currentRecordSource.load(std::memory_order_relaxed)};
 
   processADCMonoLeftChannelInput(start, numFrames);
   processADCMonoRightChannelInput(start, numFrames);
   FX::processChain(Mixer::chLeft.data(), Mixer::chRight.data(), numFrames);
+  if (recSrc == RecordSource::AdcPostFx) {
+    captureMainUSBAudio(numFrames, 1.0f);
+  }
   mixMainUSBAudio(numFrames, numSamples);
   mixFrontUSBAudio(start, numFrames);
   mixRearUSBAudio(start, numFrames);
+  if (recSrc == RecordSource::MasterLoopback) {
+    captureMainUSBAudio(numFrames, Mixer::param.gainMaster);
+  }
   processOutput(start, numFrames);
 }
 } // namespace
@@ -140,5 +176,14 @@ void onMainAdcHalfComplete() {
 void onMainAdcFullComplete() {
   ++g_debug_dma_full_callbacks;
   processBlock(AudioConfig::DMABufferSize / 2U, AudioConfig::DMABufferSize);
+}
+
+void setRecordSource(RecordSource source) {
+  currentRecordSource.store(source, std::memory_order_relaxed);
+  gUsbAudioDbg.recordSource = static_cast<uint8_t>(source);
+}
+
+RecordSource getRecordSource() {
+  return currentRecordSource.load(std::memory_order_relaxed);
 }
 } // namespace AudioPipeline

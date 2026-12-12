@@ -48,6 +48,16 @@ struct DebugState {
   volatile uint32_t measuredHz{48000U};
   volatile uint32_t fbValueQ16{48U << 16};
   volatile int32_t fbTrimQ16{0};
+
+  // Microphone recording (ISO IN)
+  volatile uint32_t txPacketCnt{0U};
+  volatile uint32_t txNonZeroPacketCnt{0U};
+  volatile uint32_t txBytesTotal{0U};
+  volatile uint16_t txLastPacketBytes{0U};
+  volatile uint32_t txAvailFrames{0U};
+  volatile uint32_t txOverrunCnt{0U};
+  volatile uint32_t txUnderrunCnt{0U};
+  volatile uint8_t recordSource{0U}; // 0: AdcPostFx, 1: MasterLoopback
 };
 
 /** @brief Query whether Speaker (OUT) interface is active (Alt 1). */
