@@ -5,6 +5,7 @@
  */
 
 #include "usb_audio_app.hpp"
+#include "audio_resampler.hpp"
 #include "audio_system.hpp"
 #include "stm32h7xx_hal.h"
 #include "tusb.h"
@@ -67,13 +68,14 @@ struct FeedbackState {
 FeatureUnitState spkFeature{};
 FeatureUnitState micFeature{};
 FeedbackState fbState{};
+AudioResampler::Controller mainUsbResampler{};
 uint32_t currentSampleRate{MXC_USB_AUDIO_SAMPLE_RATE};
 
 std::atomic<bool> spkStreaming{false};
 std::atomic<bool> micStreaming{false};
 
 // Precomputed linear gains updated in Thread mode (EP0 control) and read in
-// Priority-1 BDMA audio ISR (32-bit aligned single-instruction VLDR/VSTR).
+// Priority-2 BDMA audio ISR (32-bit aligned single-instruction VLDR/VSTR).
 volatile float spkGainLeft{1.0f};
 volatile float spkGainRight{1.0f};
 volatile float micGainLeft{1.0f};
@@ -154,11 +156,12 @@ void resetFeedbackState() {
 }
 
 void stopSpeakerStream() {
-  // Disable streaming flag first so Priority-1 BDMA ISR skips mainUSBRxBuffer
-  // before we reset its indices from Thread mode.
+  // Disable streaming flag first so BDMA ISR skips mainUSBRxBuffer before we
+  // reset its indices and ASRC detector state from Thread mode.
   spkStreaming.store(false, std::memory_order_release);
   __DMB();
   mainUSBRxBuffer.reset();
+  mainUsbResampler.requestReset();
   fbState.trimQ16 = 0;
   fbState.tim4Initialized = false;
   fbState.windowCnt = 0U;
@@ -173,6 +176,7 @@ void startSpeakerStream(uint8_t alt) {
   __DMB();
   mainUSBRxBuffer.reset();
   mainUSBRxBuffer.clearStats();
+  mainUsbResampler.requestReset();
   resetFeedbackState();
 
   tud_audio_fb_set(FeedbackNominalQ16);
@@ -280,7 +284,9 @@ void updateFeedbackOnRxPacket() {
 
   const uint32_t finalFbQ16 = clampFeedbackQ16(
       static_cast<int32_t>(fbState.baseRateQ16) + fbState.trimQ16);
-  tud_audio_fb_set(finalFbQ16);
+  if (!mainUsbResampler.isFeedbackPollDisabled()) {
+    tud_audio_fb_set(finalFbQ16);
+  }
 
   gUsbAudioDbg.rxAvailFrames = static_cast<uint32_t>(availFrames);
   gUsbAudioDbg.rxOverrunCnt = mainUSBRxBuffer.getOverrunCount();
@@ -407,6 +413,10 @@ float getSpeakerGainRight() { return spkGainRight; }
 float getMicGainLeft() { return micGainLeft; }
 
 float getMicGainRight() { return micGainRight; }
+
+void processSpeakerBlock(int16_t *outInterleaved, uint32_t numFrames) {
+  mainUsbResampler.processBlock(mainUSBRxBuffer, outInterleaved, numFrames);
+}
 } // namespace UsbAudio
 
 //--------------------------------------------------------------------+
@@ -563,6 +573,23 @@ void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf,
   feedback_param->sample_freq = currentSampleRate;
 }
 
+bool tud_audio_fb_done_isr(uint8_t func_id, bool success) {
+  (void)func_id;
+  if (!spkStreaming.load(std::memory_order_acquire)) {
+    return true;
+  }
+
+  if (success) {
+    mainUsbResampler.onUsbFbAck();
+    return true;
+  }
+
+  mainUsbResampler.onUsbFbIncomplete();
+  // Once confirmed that the host never polls Feedback EP 0x81 (e.g. Switch),
+  // stop re-arming ep_fb to eliminate useless DWC2 IISOIXFR retries/disables.
+  return !mainUsbResampler.isFeedbackPollDisabled();
+}
+
 bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
                            uint8_t func_id, uint8_t ep_out,
                            uint8_t cur_alt_setting) {
@@ -585,6 +612,7 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
 
   int16_t rxPacketBuf[MaxRxPacketSamples];
   bool hasNonZero = false;
+  bool wroteAudioPacket = false;
 
   while (true) {
     const uint16_t availBytes = tud_audio_available();
@@ -608,6 +636,7 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
 
     if (active) {
       mainUSBRxBuffer.write(rxPacketBuf, sampleCount);
+      wroteAudioPacket = true;
 
       if (!hasNonZero) {
         for (size_t i = 0U; i < sampleCount; ++i) {
@@ -630,6 +659,10 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
 
   if (hasNonZero) {
     ++gUsbAudioDbg.rxNonZeroPacketCnt;
+  }
+
+  if (wroteAudioPacket) {
+    mainUsbResampler.onUsbRxPacket();
   }
 
   if (active) {

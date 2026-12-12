@@ -33,16 +33,16 @@ void processADCMonoRightChannelInput(uint32_t start, uint32_t numFrames) {
   }
 }
 
-void mixMainUSBAudio(uint32_t numFrames, uint32_t numSamples) {
+void mixMainUSBAudio(uint32_t numFrames) {
   if (!UsbAudio::isSpeakerStreaming()) {
     return;
   }
 
   static std::array<int16_t, AudioConfig::FramesPerBlock * 2U> usbTemp{};
 
-  // Always drain the ring buffer while streaming (even if muted) so feedback
-  // stays locked and the buffer never overruns.
-  mainUSBRxBuffer.read(usbTemp.data(), numSamples);
+  // Always drain mainUSBRxBuffer via AudioResampler (even if muted) so
+  // Feedback / ASRC tracking stays locked and the ring buffer never overruns.
+  UsbAudio::processSpeakerBlock(usbTemp.data(), numFrames);
 
   const float32_t gainLeft{Mixer::param.gainMainUSB *
                            UsbAudio::getSpeakerGainLeft()};
@@ -149,7 +149,7 @@ void processBlock(uint32_t start, uint32_t end) {
   if (recSrc == RecordSource::AdcPostFx) {
     captureMainUSBAudio(numFrames, 1.0f);
   }
-  mixMainUSBAudio(numFrames, numSamples);
+  mixMainUSBAudio(numFrames);
   mixFrontUSBAudio(start, numFrames);
   mixRearUSBAudio(start, numFrames);
   if (recSrc == RecordSource::MasterLoopback) {

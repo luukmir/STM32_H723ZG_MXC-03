@@ -348,6 +348,11 @@ void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedba
 // frame_number  : current SOF count
 // interval_shift: number of bit shift i.e log2(interval) from Feedback endpoint descriptor
 TU_ATTR_FAST_FUNC void tud_audio_feedback_interval_isr(uint8_t func_id, uint32_t frame_number, uint8_t interval_shift);
+
+// Callback in ISR context when a feedback EP transfer finishes (success=true if host polled
+// and ACKed, false on incomplete/retry exhaustion). Return true to schedule the next transfer,
+// or false to stop re-arming feedback EP (e.g. hosts that never poll Explicit Feedback).
+bool tud_audio_fb_done_isr(uint8_t func_id, bool success);
 #endif // CFG_TUD_AUDIO_ENABLE_EP_OUT && CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
 
 #if CFG_TUD_AUDIO_ENABLE_INTERRUPT_EP

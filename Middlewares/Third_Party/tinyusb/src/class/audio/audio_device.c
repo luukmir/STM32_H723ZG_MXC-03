@@ -313,6 +313,12 @@ TU_ATTR_WEAK TU_ATTR_FAST_FUNC void tud_audio_feedback_interval_isr(uint8_t func
   (void) frame_number;
   (void) interval_shift;
 }
+
+TU_ATTR_WEAK bool tud_audio_fb_done_isr(uint8_t func_id, bool success) {
+  (void) func_id;
+  (void) success;
+  return true;
+}
 #endif
 
 #if CFG_TUD_AUDIO_ENABLE_INTERRUPT_EP
@@ -1528,9 +1534,10 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
     // Transmission of feedback EP finished
     if (audio->ep_fb == ep_addr) {
-      // Schedule a transmit with the new value if EP is not busy
-      // Schedule next transmission - value is changed bytud_audio_n_fb_set() in the meantime or the old value gets sent
-      audiod_fb_send(func_id, true);
+      // Notify application of ACK vs incomplete; only re-arm if application wants feedback polling.
+      if (tud_audio_fb_done_isr(func_id, result == XFER_RESULT_SUCCESS)) {
+        audiod_fb_send(func_id, true);
+      }
       return true;
     }
   #endif
