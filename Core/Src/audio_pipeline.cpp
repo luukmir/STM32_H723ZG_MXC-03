@@ -11,14 +11,6 @@
 #include <array>
 #include <atomic>
 
-// C-linkage diagnostic counters referenced by usbd_audio.c / usbd_audio_if.c.
-extern "C" {
-volatile uint32_t g_debug_samples_in = 0U;
-volatile uint32_t g_debug_samples_out = 0U;
-volatile uint32_t g_debug_dma_half_callbacks = 0U;
-volatile uint32_t g_debug_dma_full_callbacks = 0U;
-}
-
 namespace AudioPipeline {
 namespace {
 std::atomic<RecordSource> currentRecordSource{RecordSource::AdcPostFx};
@@ -51,7 +43,6 @@ void mixMainUSBAudio(uint32_t numFrames, uint32_t numSamples) {
   // Always drain the ring buffer while streaming (even if muted) so feedback
   // stays locked and the buffer never overruns.
   mainUSBRxBuffer.read(usbTemp.data(), numSamples);
-  g_debug_samples_out += numSamples;
 
   const float32_t gainLeft{Mixer::param.gainMainUSB *
                            UsbAudio::getSpeakerGainLeft()};
@@ -169,12 +160,10 @@ void processBlock(uint32_t start, uint32_t end) {
 } // namespace
 
 void onMainAdcHalfComplete() {
-  ++g_debug_dma_half_callbacks;
   processBlock(0U, AudioConfig::DMABufferSize / 2U);
 }
 
 void onMainAdcFullComplete() {
-  ++g_debug_dma_full_callbacks;
   processBlock(AudioConfig::DMABufferSize / 2U, AudioConfig::DMABufferSize);
 }
 

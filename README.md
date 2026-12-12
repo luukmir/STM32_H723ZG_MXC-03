@@ -13,10 +13,10 @@
 
 本プロジェクトでは、以下の組込みオーディオ特有の課題をハードウェア・ソフトウェアの両面から解決しています。
 
-1. **異種クロックドメインの完全同期（USB 非同期フィードバック制御）**
-   - オーディオ側（SAI4 マスター、PLL3 による正確な 12.288 MHz = 256 × 48 kHz）と USB ホスト側（1 ms SOF）のクロック差を吸収するため、UAC 1.0 **Asynchronous（非同期）モード** と明示的 **Feedback Endpoint (`0x81`, 10.14 固定小数点)** を実装。
-   - 外部クロック入力モードのタイマー（`TIM4`）で SAI4 の LRCLK (48 kHz) エッジ数を 32 SOF (32 ms) ごとに直接計測し、リングバッファ残量の微小トリムを加えてホストへフィードバックすることで、長時間の連続再生でもオーバーラン／アンダーランを防ぎます。
-   - `SET_INTERFACE(1, 1)` での即時プライミングと `DataIn` / `IsoINIncomplete` での全フレーム（偶数・奇数フレーム 100%）再投入により、厳格な **Apple（macOS / iOS）** および **Windows** の両方で初回から安定再生できます。
+1. **異種クロックドメインの完全同期と双方向 USB Audio（TinyUSB UAC 1.0 Full-Duplex）**
+   - USB スタックに **TinyUSB v0.21.0** を採用し、**48 kHz / 16-bit / Stereo の再生（Speaker OUT `0x01`）＋録音（Mic IN `0x82`）＋明示的 Feedback（ISO IN `0x81`, 10.14 固定小数点 3 byte, `bRefresh = 0`）** を単一の Full-Speed PHY 上でフルデュプレックス動作させています。
+   - 再生側では、外部クロック入力モードの `TIM4`（`PD12`）で SAI4 の LRCLK (48 kHz) エッジ数を 32 パケット (32 ms) ごとに実測し、`mainUSBRxBuffer` 残量トリム（目標 512 frames）を合成して `tud_audio_fb_set()` へ渡すことで、ホストと SAI4 のクロック差を吸収します（ホスト音量・ミュートも L/R 事前計算ゲインで反映）。
+   - 録音側では、`AudioPipeline::RecordSource`（デフォルト: **ADC 楽器入力＋FX 適用後**、将来切替: **マスターミックス／ループバック**）から `mainUSBTxBuffer` へ書き込み、`tud_audio_tx_done_isr()` 内でバッファ残量に応じて **47 / 48 / 49 frames（188 / 192 / 196 B）** を動的選択することで、±2.08% までのクロック偏差でもオーバーラン／アンダーランなく安定録音できます。
 2. **2 マイコン間 I2S 接続の位相・ビットずれ防止（独自 LinkSync プロトコル）**
    - I2S Slave TX（F411）↔ SAI Slave RX（H723）は起動順やクロック投入タイミングによって 1 ビット／1 フレームずれて爆音ノイズになる問題があります。
    - そこで `H723_READY_OUT` (`PF7`) / `F411_READY_IN` (`PF8`) の 2 線ハンドシェイクと **L/R 独立の同期用ダミーパターン（L: `0x96A5` / R: `0x5A69`）** を導入し、8 ブロック連続一致でビットずれ・L/R 反転がないことを確認したのち、実音声への切替完了を待ってから 20 ms フェードインで開くことで、起動順を問わず無ノイズで接続できます。
@@ -48,8 +48,9 @@ flowchart LR
     subgraph H723["メイン機: mxc-03-dsp (STM32H723ZG @ 550 MHz)"]
         SAI4A["SAI4_A (Master RX / 48kHz クロック親)"]
         FX["FX Chain (BassPreAmp / AutoWah)"]
-        USB_M["USB_OTG_HS (UAC 1.0 Async + TIM4 Feedback)"]
-        RB["AudioRingBuffer (Lock-Free / Overrun保護)"]
+        USB_M["USB_OTG_HS (TinyUSB UAC 1.0 Full-Duplex + TIM4 Feedback)"]
+        RB_RX["mainUSBRxBuffer (Lock-Free SPSC)"]
+        RB_TX["mainUSBTxBuffer (Lock-Free SPSC)"]
         SAI1A["SAI1_A (Slave RX + LinkSync)"]
         SAI1B["SAI1_B (Slave RX / SAI4同期)"]
         MIX["6ch デジタルミキサー & Master (float32 / 1ms / 出力クランプ)"]
@@ -59,17 +60,18 @@ flowchart LR
 
     subgraph Outputs["出力"]
         OUT_DAC["外部 DAC / モニター出力 (MN)"]
-        OUT_REC["Main USB 録音出力 (予定: UAC 2.0)"]
+        OUT_REC["Main USB 録音出力 (PC / Mac へ Mic IN)"]
         OUT_OLED["OLED / PC Simulator (USART3 115200bps)"]
     end
 
     IN_ADC -->|"I2S 32bit (直結)"| SAI4A --> FX --> MIX
-    IN_MAIN -->|"USB Audio + Feedback (直結)"| USB_M --> RB --> MIX
+    FX -->|"録音タップ (デフォルト: AdcPostFx)"| RB_TX --> USB_M -->|"USB Audio IN (47-49f動的制御)"| OUT_REC
+    MIX -.->|"将来オプション: MasterLoopback"| RB_TX
+    IN_MAIN -->|"USB Audio OUT + Feedback (直結)"| USB_M --> RB_RX --> MIX
     IN_FRONT -->|"USB Audio + Feedback"| F4_FRONT -->|"I2S + LinkSync (SAI4クロック同期)"| SAI1A --> MIX
     IN_REAR -->|"USB Audio + Feedback"| F4_REAR -->|"I2S (SAI4クロック同期)"| SAI1B --> MIX
 
     MIX --> SAI4B -->|"I2S 32bit"| OUT_DAC
-    MIX -.->|"双方向化予定"| OUT_REC
     UI -->|"128x64 VRAM 非同期送信 / コマンド受信"| OUT_OLED
 ```
 
@@ -86,11 +88,12 @@ flowchart LR
 | **MCU** | STM32H723ZGT6（Cortex-M7 シングルコア、FPU `fpv5-sp-d16`） |
 | **ボード** | NUCLEO-H723ZG（Nucleo-144、ST-Link v3 搭載） |
 | **システムクロック** | **550 MHz**（HSE Bypass 8 MHz → PLL1: M=4, N=275, P=1） |
-| **オーディオクロック** | **12.288 MHz**（PLL3: M=5, N=192, P=25 → 256 × 48 kHz） |
+| **オーディオクロック** | **12.288 MHz**（本番設計値 PLL3: M=5, N=192, P=25, FRACN=0 → 256 × 48 kHz ※ Nucleo 検証用に `PLL3N=190, FRACN=6240` で校正中、`main.cpp` に戻し手順記載） |
 | **USB クロック** | 48 MHz（内蔵 HSI48 → `USB_OTG_HS` 内蔵 FS PHY 使用） |
 | **メモリ** | Flash 1 MB / ITCM 64 KB / DTCM 128 KB / RAM_D1 320 KB / RAM_D2 32 KB / RAM_D3 (`.sram4`) 16 KB |
-| **開発言語・環境** | C++14（アプリ・DSP・UI）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0、GNU Tools for STM32 12.3 |
+| **開発言語・環境** | C++14（アプリ・DSP・UI・USB 制御）+ C11（HAL / TinyUSB）、STM32CubeIDE 1.17.0、GNU Tools for STM32 12.3 |
 | **DSP ライブラリ** | ARM CMSIS-DSP（`arm_biquad_cascade_df1_f32` 等） |
+| **USB スタック** | **TinyUSB v0.21.0**（Synopsys DWC2 ドライバ、ベアメタル `OPT_OS_NONE`、最小構成ベンダリング） |
 
 ### オーディオ・USB 仕様
 
@@ -98,8 +101,10 @@ flowchart LR
 |---|---|
 | **サンプリング周波数** | 48 kHz（1 ブロック = 48 フレーム = 1 ms） |
 | **内部処理フォーマット** | 32-bit 浮動小数点（ステレオ L/R） |
-| **USB Audio 規格** | UAC 1.0 Asynchronous（48 kHz / 16-bit / Stereo、Full-Speed） |
-| **USB Feedback 方式** | 明示的 ISO IN EP (`0x81`, 3 byte, 10.14 固定小数点, `bRefresh = 2` = 4 ms) |
+| **USB Audio 規格** | **UAC 1.0 Full-Duplex Asynchronous**（48 kHz / 16-bit / Stereo 再生＋録音、Full-Speed、VID `0x0483` / PID `0x5731`） |
+| **USB エンドポイント** | `0x01` Speaker ISO OUT (196 B) / `0x81` Explicit Feedback ISO IN (3 B, 10.14 形式, `bRefresh = 0`) / `0x82` Mic ISO IN (196 B, 47–49 frames 動的制御) |
+| **USB 音量・ミュート** | Speaker / Mic 独立 Feature Unit（`-80.0 dB`〜`0.0 dB`、0.5 dB 刻み、Master / L / R 対応） |
+| **録音ソース選択** | `AudioPipeline::RecordSource` — デフォルト: `AdcPostFx`（ADC 楽器入力＋FX 適用後）、将来切替: `MasterLoopback`（マスターミックス） |
 | **DMA 構成** | SAI4_A / SAI4_B: **BDMA** Ch0/Ch1（Circular、`.sram4` 配置）<br/>SAI1_A / SAI1_B: **DMA1** Stream0/Stream1（Circular） |
 | **エフェクトチェーン** | 最大 5 スロット（`FX::MaxChainCount = 5`）、スロット別バイパス対応<br/>- Slot 0: **BassPreAmp**（Low Shelf 60 Hz / High Shelf 4 kHz、最大 +18 dB、デフォルト ON）<br/>- Slot 1: **AutoWah**（エンベロープ追従 Biquad、150–6000 Hz、デフォルトバイパス） |
 | **ミキサー系統** | `I1` (ADC L) / `I2` (ADC R) / `UM` (Main USB) / `UF` (Front USB) / `UR` (Rear USB) / `MN` (Master)（各 20 ステップ調整） |
@@ -115,7 +120,7 @@ flowchart LR
 | **Front USB (F411) 受信** | `SAI1_Block_A` (Slave RX) | `PD6` (`SD_A`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
 | **Rear USB (増設) 受信** | `SAI1_Block_B` (Slave RX) | `PF6` (`SD_B`) | `SAI4` 外部同期での 16-bit extended I2S 受信 |
 | **LinkSync ハンドシェイク** | `GPIO` | `PF7` (`H723_READY_OUT`), `PF8` (`F411_READY_IN`) | F411 との同期状態通知（L:`0x96A5` / R:`0x5A69` パターン検出後に High） |
-| **USB Audio (Main)** | `USB_OTG_HS` (FS PHY) | `PA11` (`DM`), `PA12` (`DP`), `PA8` (`SOF`) | ホスト PC との UAC 1.0 非同期オーディオ通信 |
+| **USB Audio (Main)** | `USB_OTG_HS` (FS PHY) | `PA11` (`DM`), `PA12` (`DP`)（VBUS sensing OFF） | ホスト PC との UAC 1.0 Full-Duplex 非同期オーディオ通信 |
 | **Feedback 用 LRCLK 計測** | `TIM4` (External Clock 1) | `PD12` (`TIM4_CH1`) | `SAI4_FS_A` (48 kHz) の立ち上がりエッジをカウント |
 | **ロータリーエンコーダ** | `TIM3` (Encoder TI12) | `PC6` (`CH1`), `PC7` (`CH2`) | 音量・チャンネル操作（×4 デコード、4 カウント＝1 ステップ） |
 | **ユーザーボタン** | `BSP_PB` (`EXTI15_10`) | オンボード青ボタン (`BUTTON_USER`) | 短押し: 決定/モード切替 (`E`)、500 ms 以上長押し: ホーム復帰 (`R`) |
@@ -131,8 +136,12 @@ MXC-03/
 │   ├── Inc/
 │   │   ├── audio_system.hpp        # オーディオ設定、変換/クランプ、DMAバッファ宣言、Mixer状態
 │   │   ├── audio_ring_buffer.hpp   # std::atomic ロックフリー・リングバッファ (オーバーラン保護付き)
-│   │   ├── audio_pipeline.hpp      # 1 ms オーディオブロック処理・ミキシングパイプライン
+│   │   ├── audio_pipeline.hpp      # 1 ms オーディオブロック処理・ミキシング・録音ソース切替
 │   │   ├── link_sync.hpp           # F411 間 I2S LinkSync 受信ハンドシェイク・フェードイン制御
+│   │   ├── tusb_config.h           # TinyUSB 設定 (STM32H7 rhport 0 FS, UAC 1.0 Full-Duplex)
+│   │   ├── usb_hw.h                # USB_OTG_HS クロック/GPIO/NVIC 初期化 & VBUS sensing OFF
+│   │   ├── usb_descriptors.h       # UAC 1.0 インターフェース/EP/Entity ID・フォーマット定義
+│   │   ├── usb_audio_app.hpp       # TinyUSB 音声状態 API・Live Expressions 診断構造体 (gUsbAudioDbg)
 │   │   ├── effector.hpp            # エフェクター抽象基底クラス
 │   │   ├── effects_chain.hpp       # 5スロット・エフェクトチェーン管理
 │   │   ├── bass_preamp.hpp         # 2バンド・ベースプリアンプ (Low/High Shelf)
@@ -142,26 +151,25 @@ MXC-03/
 │   │   ├── ui_controller.hpp       # 3モード UI ステートマシン
 │   │   └── ui_input_manager.hpp    # TIM3 エンコーダ / ボタン / UART 入力統合
 │   └── Src/
-│       ├── main.cpp                # ペリフェラル初期化、NVIC 優先度設定、HAL コールバック配線
-│       ├── audio_system.cpp        # DMAバッファ (.sram4配置含む)・リングバッファ実体
-│       ├── audio_pipeline.cpp      # ADC → FX → 3系統 USB ミックス → 出力クランプ処理
+│       ├── main.cpp                # ペリフェラル初期化、TinyUSB 起動、NVIC 優先度設定、HAL コールバック配線
+│       ├── audio_system.cpp        # DMAバッファ (.sram4配置含む)・RX/TX リングバッファ実体
+│       ├── audio_pipeline.cpp      # ADC → FX → 録音タップ → 3系統 USB ミックス → 出力クランプ処理
 │       ├── link_sync.cpp           # LinkSync 3状態ハンドシェイク・切断監視
+│       ├── usb_hw.c                # OTG_HS ハードウェア初期化・tusb_time_millis_api()
+│       ├── usb_descriptors.c       # UAC 1.0 Full-Duplex ディスクリプタ一式 ("MXC-03", PID 0x5731)
+│       ├── usb_audio_app.cpp       # TinyUSB 制御/RX/TX コールバック・TIM4 Feedback・動的 Mic パケット制御
 │       ├── effects_chain.cpp       # エフェクトチェーン実行
 │       ├── bass_preamp.cpp         # CMSIS-DSP Biquad 係数計算・フィルタ処理
 │       ├── auto_wah.cpp            # ステレオ対応エンベロープ検出・動的フィルタ更新
 │       ├── display_engine.cpp      # 描画プリミティブ・HAL_UART_Transmit_IT 転送管理
 │       ├── ui_controller.cpp       # テーブル駆動メーター描画・ゲイン調整コマンド処理
 │       └── ui_input_manager.cpp    # 入力ポーリング・長押し判定
-├── Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/
-│   ├── Inc/usbd_audio.h            # UAC 1.0 定義（非同期 Feedback 拡張）
-│   └── Src/usbd_audio.c            # UAC 1.0 + TIM4/SOF 計測 Feedback + Alt切替制御
-├── USB_DEVICE/
-│   ├── App/usbd_audio_if.c         # USB 受信 → mainUSBRxBuffer 橋渡し
-│   ├── App/usbd_desc.c             # USB デバイスディスクリプタ（Product: "MXC-03"）
-│   └── Target/usbd_conf.c          # USB_OTG_HS FIFO 設定 (RX:0x200, TX0:0x80, TX1:0x172)
+├── Middlewares/Third_Party/tinyusb/
+│   ├── LICENSE                     # TinyUSB MIT License
+│   └── src/                        # TinyUSB v0.21.0 最小構成 (core / audio_device / dwc2_stm32)
 ├── Simulation/
 │   └── oled_simulator.py           # Pygame による 128x64 OLED ライブシミュレータ
-└── MXC-03.ioc                      # STM32CubeMX 構成ファイル
+└── MXC-03.ioc                      # STM32CubeMX 構成記録（以降コード生成不使用・手動管理）
 ```
 
 ---
@@ -173,11 +181,16 @@ MXC-03/
    - 処理順：
      1. ADC 入力（`I1` / `I2`）を 32-bit int → float 変換＆ゲイン適用
      2. `FX::processChain()` で有効なエフェクトチェーンを通過（楽器入力のみに適用）
-     3. `mixMainUSBAudio()` で `mainUSBRxBuffer`（H723 USB）を加算
-     4. `mixFrontUSBAudio()` で `frontUSBRxBuffer`（F411 #1 I2S、LinkSync 確立時のみ＋20 ms フェードイン）を加算
-     5. `mixRearUSBAudio()` で `rearUSBRxBuffer`（F411 #2 I2S）を加算
-     6. `processOutput()` でマスターゲイン適用・`[-1.0f, 1.0f]` クランプ＋NaN ガード後に int32 変換して `monitorTxBuffer`（`SAI4_Block_B`）へ出力
-2. **メインループ（非リアルタイム処理）**
+     3. `RecordSource::AdcPostFx` 時、`captureMainUSBAudio()` で FX 適用後のステレオ音声を `mainUSBTxBuffer` へ書き込み
+     4. `mixMainUSBAudio()` で `mainUSBRxBuffer`（H723 USB、ホスト音量・ミュート反映）を加算
+     5. `mixFrontUSBAudio()` で `frontUSBRxBuffer`（F411 #1 I2S、LinkSync 確立時のみ＋20 ms フェードイン）を加算
+     6. `mixRearUSBAudio()` で `rearUSBRxBuffer`（F411 #2 I2S）を加算
+     7. `RecordSource::MasterLoopback` 時、`captureMainUSBAudio()` でマスターゲイン適用後のミックス音声を `mainUSBTxBuffer` へ書き込み
+     8. `processOutput()` でマスターゲイン適用・`[-1.0f, 1.0f]` クランプ＋NaN ガード後に int32 変換して `monitorTxBuffer`（`SAI4_Block_B`）へ出力
+2. **USB 割り込み（`OTG_HS_IRQHandler` / 優先度 3）**
+   - `tud_int_handler(0)` 経由で `tud_audio_rx_done_isr()`（受信 → `mainUSBRxBuffer` 書き込み＋TIM4/残量 Feedback 更新）および `tud_audio_tx_done_isr()`（`mainUSBTxBuffer` → 47/48/49 frames 動的送信）を実行します。
+3. **メインループ（非リアルタイム処理）**
+   - `tud_task()` による TinyUSB 制御転送（EP0 Set/Get Interface、Feature Unit 音量・ミュート等）の処理
    - `LinkSync::pollDisconnect()` による `F411_READY_IN` 監視と切断時のバッファクリア／ロック解除
    - `UiInput::processLoop()` によるロータリーエンコーダ・ボタン長押し処理、必要時の画面再描画、および非ブロッキング UART 送信 (`Display::processPendingTx()`)
 
@@ -210,13 +223,14 @@ python oled_simulator.py
 - [x] **#001 Apple デバイスで最初の 1 回のみ再生できない問題** — `SET_INTERFACE(1, 1)` での即時 Feedback プライミング、全フレーム再投入、UAC 1.0 ディスクリプタ修正により解消（F411 にて実機検証済み・H723 へ同一実装を反映済み）。
 - [x] **#004 オーディオ出力クリッピング保護・リングバッファ保護・割り込み優先度整理・UART 非ブロッキング化** — 完了。
 - [x] **#005 `main.cpp` モジュール分割・UI テーブル駆動化・DSP 細部と未使用コード整理** — 完了。
-- [ ] **#003 / #006 録音デバイス（USB Audio IN）対応 & TinyUSB (UAC 2.0) 移行** — メイン機（H723）側の USB スタックを TinyUSB (UAC 2.0) へ移行し、再生＋録音の双方向オーディオを実現予定。
+- [x] **#003 / #006 TinyUSB (UAC 1.0 Full-Duplex) 移行 & 録音デバイス（USB Audio IN）対応** — メイン機（H723）の USB スタックを TinyUSB v0.21.0 へ移行し、48 kHz / 16-bit / Stereo の再生＋録音同時動作（Explicit Feedback＋47–49 frames 動的 TX 制御＋録音ソース切替基盤）を実現完了。
 - [ ] **#002 PS4 / Nintendo Switch などのコンソール機が USB Feedback に非対応な問題** — コンソール接続を集約する F411 (`mxc-03-usb-bridge`) 側で、Feedback 未回収ホストを自動判定してソフト側レート追従を行う対策を予定。
-- [ ] 実機 OLED ディスプレイ接続およびエフェクトパラメータの UI 操作対応。
+- [ ] 実機 OLED ディスプレイ接続およびエフェクトパラメータ／録音ソース（`AdcPostFx` / `MasterLoopback`）の UI 操作対応。
 
 ---
 
 ## ライセンス
 
-- ユーザー実装コード（C++ オーディオ処理・DSP・UI・シミュレータ）: BSD 3-Clause（詳細は [LICENSE.md](LICENSE.md) 参照）
-- STM32 HAL / CMSIS / USB Middleware: STMicroelectronics / ARM の各ライセンスに従います。
+- ユーザー実装コード（C++ オーディオ処理・DSP・UI・USB アプリ・シミュレータ）: BSD 3-Clause（詳細は [LICENSE.md](LICENSE.md) 参照）
+- TinyUSB v0.21.0: MIT License（[Middlewares/Third_Party/tinyusb/LICENSE](Middlewares/Third_Party/tinyusb/LICENSE) 参照）
+- STM32 HAL / CMSIS: STMicroelectronics / ARM の各ライセンスに従います。

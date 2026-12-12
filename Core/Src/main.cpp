@@ -622,15 +622,6 @@ static void MX_GPIO_Init(void)
 // --- Hardware / HAL Callbacks (C Linkage) ---
 // These functions must use C linkage to be visible to the STM32 HAL drivers.
 extern "C" {
-void mainUSBRxBufferReset() { mainUSBRxBuffer.reset(); }
-void mainUSBRxBufferWrite(int16_t *data, uint32_t length) {
-  mainUSBRxBuffer.write(data, length);
-}
-
-int32_t mainUSBRxBufferGetAvailableFrames(void) {
-  return (int32_t)mainUSBRxBuffer.getAvailableFrames();
-}
-
 void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai == &hsai_BlockA1) {
     LinkSync::onFrontUsbBlockReceived(0U);

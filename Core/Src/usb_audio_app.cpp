@@ -1,7 +1,7 @@
 /**
  * @file usb_audio_app.cpp
  * @brief TinyUSB UAC 1.0 Full-Duplex control callbacks, speaker playback path,
- * explicit feedback synchronization, and microphone recording path (Step 4).
+ * explicit feedback synchronization, and microphone recording path.
  */
 
 #include "usb_audio_app.hpp"
@@ -12,10 +12,6 @@
 
 #include <atomic>
 #include <cmath>
-
-extern "C" {
-extern volatile uint32_t g_debug_samples_in;
-}
 
 UsbAudio::DebugState gUsbAudioDbg{};
 
@@ -612,7 +608,6 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
 
     if (active) {
       mainUSBRxBuffer.write(rxPacketBuf, sampleCount);
-      g_debug_samples_in += static_cast<uint32_t>(sampleCount);
 
       if (!hasNonZero) {
         for (size_t i = 0U; i < sampleCount; ++i) {
