@@ -7,11 +7,37 @@
 #include "ui_controller.hpp"
 #include "audio_system.hpp"
 #include "display_engine.hpp"
+#include <array>
+#include <cstddef>
 
 namespace UI {
 namespace {
 constexpr int GainSteps{20};
 constexpr int PixelsPerStep{2};
+constexpr int BarWidth{9};
+constexpr int BarSpacing{11};
+constexpr int LabelY{5};
+constexpr int BarBottomY{55};
+constexpr int CursorY{60};
+
+struct ChannelDescriptor {
+  const char *label;
+  float32_t Mixer::Parameter::*gainMember;
+};
+
+constexpr std::array<ChannelDescriptor, 6> Channels{{
+    {"I1", &Mixer::Parameter::gainADCLeft},
+    {"I2", &Mixer::Parameter::gainADCRight},
+    {"UM", &Mixer::Parameter::gainMainUSB},
+    {"UF", &Mixer::Parameter::gainFrontUSB},
+    {"UR", &Mixer::Parameter::gainRearUSB},
+    {"MN", &Mixer::Parameter::gainMaster},
+}};
+constexpr int32_t SelectableChannelCount{5};
+
+int channelBarX(size_t index) {
+  return BarSpacing + static_cast<int>(index) * (BarSpacing + BarWidth);
+}
 
 int gainToSteps(float32_t gain) {
   const float32_t clamped{Mixer::clampGain(gain)};
@@ -62,134 +88,69 @@ void initialize() {
 void render() {
   Display::clear();
 
-  int barWidth{9};
-  int spacing{11};
-
-  // Calculate bar heights from mixer gains
-  int in1Height{gainToBarHeight(Mixer::param.gainADCLeft)};
-  int in2Height{gainToBarHeight(Mixer::param.gainADCRight)};
-  int mainUSBHeight{gainToBarHeight(Mixer::param.gainMainUSB)};
-  int frontUSBHeight{gainToBarHeight(Mixer::param.gainFrontUSB)};
-  int rearUSBHeight{gainToBarHeight(Mixer::param.gainRearUSB)};
-  int masterHeight{gainToBarHeight(Mixer::param.gainMaster)};
-
-  // Draw channel labels
-  Display::drawString(1 * spacing - 1, 5, "I1");
-  Display::drawString(2 * spacing + 1 * barWidth - 1, 5, "I2");
-  Display::drawString(3 * spacing + 2 * barWidth - 1, 5, "UM");
-  Display::drawString(4 * spacing + 3 * barWidth - 1, 5, "UF");
-  Display::drawString(5 * spacing + 4 * barWidth - 1, 5, "UR");
-  Display::drawString(6 * spacing + 5 * barWidth - 1, 5, "MN");
-
-  // Draw bars based on current mode
-  if (state.currentMode == UI::Mode::HomeAdjustMasterVol) {
-    Display::drawBar(1 * spacing, 55, barWidth, in1Height);
-    Display::drawBar(2 * spacing + 1 * barWidth, 55, barWidth, in2Height);
-    Display::drawBar(3 * spacing + 2 * barWidth, 55, barWidth, mainUSBHeight);
-    Display::drawBar(4 * spacing + 3 * barWidth, 55, barWidth, frontUSBHeight);
-    Display::drawBar(5 * spacing + 4 * barWidth, 55, barWidth, rearUSBHeight);
-    Display::drawBar(6 * spacing + 5 * barWidth, 55, barWidth, masterHeight);
+  for (size_t i = 0U; i < Channels.size(); ++i) {
+    const int x{channelBarX(i)};
+    const float32_t gain{Mixer::param.*(Channels[i].gainMember)};
+    Display::drawString(x - 1, LabelY, Channels[i].label);
+    Display::drawBar(x, BarBottomY, BarWidth, gainToBarHeight(gain));
   }
 
-  else if (state.currentMode == UI::Mode::SelectChannel) {
-    Display::drawBar(1 * spacing, 55, barWidth, in1Height);
-    Display::drawBar(2 * spacing + 1 * barWidth, 55, barWidth, in2Height);
-    Display::drawBar(3 * spacing + 2 * barWidth, 55, barWidth, mainUSBHeight);
-    Display::drawBar(4 * spacing + 3 * barWidth, 55, barWidth, frontUSBHeight);
-    Display::drawBar(5 * spacing + 4 * barWidth, 55, barWidth, rearUSBHeight);
-    Display::drawBar(6 * spacing + 5 * barWidth, 55, barWidth, masterHeight);
-
-    if (state.selectedIdx == 0)
-      Display::drawBar(1 * spacing, 60, barWidth, 1);
-    if (state.selectedIdx == 1)
-      Display::drawBar(2 * spacing + 1 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 2)
-      Display::drawBar(3 * spacing + 2 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 3)
-      Display::drawBar(4 * spacing + 3 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 4)
-      Display::drawBar(5 * spacing + 4 * barWidth, 60, barWidth, 1);
-  }
-
-  else if (state.currentMode == UI::Mode::AdjustChannelVol) {
-    Display::drawBar(1 * spacing, 55, barWidth, in1Height);
-    Display::drawBar(2 * spacing + 1 * barWidth, 55, barWidth, in2Height);
-    Display::drawBar(3 * spacing + 2 * barWidth, 55, barWidth, mainUSBHeight);
-    Display::drawBar(4 * spacing + 3 * barWidth, 55, barWidth, frontUSBHeight);
-    Display::drawBar(5 * spacing + 4 * barWidth, 55, barWidth, rearUSBHeight);
-    Display::drawBar(6 * spacing + 5 * barWidth, 55, barWidth, masterHeight);
-
-    if (state.selectedIdx == 0)
-      Display::drawBar(1 * spacing, 60, barWidth, 1);
-    if (state.selectedIdx == 1)
-      Display::drawBar(2 * spacing + 1 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 2)
-      Display::drawBar(3 * spacing + 2 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 3)
-      Display::drawBar(4 * spacing + 3 * barWidth, 60, barWidth, 1);
-    if (state.selectedIdx == 4)
-      Display::drawBar(5 * spacing + 4 * barWidth, 60, barWidth, 1);
+  if (state.currentMode != Mode::HomeAdjustMasterVol &&
+      state.selectedIdx >= 0 && state.selectedIdx < SelectableChannelCount) {
+    const int cursorX{channelBarX(static_cast<size_t>(state.selectedIdx))};
+    Display::drawBar(cursorX, CursorY, BarWidth, 1);
   }
 
   Display::updateDisplay();
 }
 
 void processCommand(char cmd) {
-  // Reset command
   if (cmd == 'R') {
-    state.currentMode = UI::Mode::HomeAdjustMasterVol;
+    state.currentMode = Mode::HomeAdjustMasterVol;
     state.selectedIdx = 0;
+    isRenderNeeded = true;
+    return;
   }
 
-  if (state.currentMode == UI::Mode::HomeAdjustMasterVol) {
-    if (cmd == 'D')
+  switch (state.currentMode) {
+  case Mode::HomeAdjustMasterVol:
+    if (cmd == 'D') {
       nudgeGain(Mixer::param.gainMaster, +1);
-    if (cmd == 'A')
+    } else if (cmd == 'A') {
       nudgeGain(Mixer::param.gainMaster, -1);
-    if (cmd == 'E')
-      state.currentMode = UI::Mode::SelectChannel;
-  }
-
-  else if (state.currentMode == UI::Mode::SelectChannel) {
-    if (cmd == 'D')
-      state.selectedIdx = (state.selectedIdx + 1) % 5;
-    if (cmd == 'A')
-      state.selectedIdx = (state.selectedIdx - 1 + 5) % 5;
-    if (cmd == 'E')
-      state.currentMode = UI::Mode::AdjustChannelVol;
-  }
-
-  else if (state.currentMode == UI::Mode::AdjustChannelVol) {
-    if (state.selectedIdx == 0) {
-      if (cmd == 'D')
-        nudgeGain(Mixer::param.gainADCLeft, +1);
-      if (cmd == 'A')
-        nudgeGain(Mixer::param.gainADCLeft, -1);
-    } else if (state.selectedIdx == 1) {
-      if (cmd == 'D')
-        nudgeGain(Mixer::param.gainADCRight, +1);
-      if (cmd == 'A')
-        nudgeGain(Mixer::param.gainADCRight, -1);
-    } else if (state.selectedIdx == 2) {
-      if (cmd == 'D')
-        nudgeGain(Mixer::param.gainMainUSB, +1);
-      if (cmd == 'A')
-        nudgeGain(Mixer::param.gainMainUSB, -1);
-    } else if (state.selectedIdx == 3) {
-      if (cmd == 'D')
-        nudgeGain(Mixer::param.gainFrontUSB, +1);
-      if (cmd == 'A')
-        nudgeGain(Mixer::param.gainFrontUSB, -1);
-    } else if (state.selectedIdx == 4) {
-      if (cmd == 'D')
-        nudgeGain(Mixer::param.gainRearUSB, +1);
-      if (cmd == 'A')
-        nudgeGain(Mixer::param.gainRearUSB, -1);
+    } else if (cmd == 'E') {
+      state.currentMode = Mode::SelectChannel;
     }
+    break;
 
-    if (cmd == 'E')
-      state.currentMode = UI::Mode::SelectChannel;
+  case Mode::SelectChannel:
+    if (cmd == 'D') {
+      state.selectedIdx = (state.selectedIdx + 1) % SelectableChannelCount;
+    } else if (cmd == 'A') {
+      state.selectedIdx =
+          (state.selectedIdx - 1 + SelectableChannelCount) %
+          SelectableChannelCount;
+    } else if (cmd == 'E') {
+      state.currentMode = Mode::AdjustChannelVol;
+    }
+    break;
+
+  case Mode::AdjustChannelVol:
+    if (state.selectedIdx >= 0 && state.selectedIdx < SelectableChannelCount) {
+      float32_t &targetGain{
+          Mixer::param.*(Channels[static_cast<size_t>(state.selectedIdx)].gainMember)};
+      if (cmd == 'D') {
+        nudgeGain(targetGain, +1);
+      } else if (cmd == 'A') {
+        nudgeGain(targetGain, -1);
+      }
+    }
+    if (cmd == 'E') {
+      state.currentMode = Mode::SelectChannel;
+    }
+    break;
   }
+
   isRenderNeeded = true;
 }
 } // namespace UI

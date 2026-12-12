@@ -1,9 +1,9 @@
-# MXC-03 — STM32H723 + STM32F411 マルチ USB オーディオミキサー & ベース用マルチエフェクター
+# MXC-03 (`mxc-03-dsp`) — STM32H723 + STM32F411 マルチ USB オーディオミキサー & ベース用マルチエフェクター
 
-**MXC-03** は、STM32H723ZG（Cortex-M7 @ 550 MHz）をメイン DSP／デジタルミキサーとし、外部サブマイコン（STM32F411CE: `USB-I2S_Bridge`）と I2S 連携させることで、**楽器入力（ADC）＋最大 3 系統の独立 USB Audio 入力を単一のマスタークロック上でリアルタイムにミキシング・エフェクト処理できる自作オーディオインターフェース／ミキサー**です。
+**MXC-03** は、STM32H723ZG（Cortex-M7 @ 550 MHz）をメイン DSP／デジタルミキサーとし、外部サブマイコン（STM32F411CE: [`mxc-03-usb-bridge`](https://github.com/luukmir/mxc-03-usb-bridge)、1 台につき USB 1 系統）と I2S 連携させることで、**楽器入力（ADC）＋最大 3 系統の独立 USB Audio 入力を単一のマスタークロック上でリアルタイムにミキシング・エフェクト処理できる自作オーディオインターフェース／ミキサー**です。
 
-> 本リポジトリは **メイン機（STM32H723ZG）** のファームウェアです。  
-> サブ USB 入力ブリッジ（STM32F411CE）側の実装は **`USB-I2S_Bridge`** リポジトリにあります。
+> 本リポジトリ（`mxc-03-dsp`）は **メイン機（STM32H723ZG）** のファームウェアです。  
+> サブ USB 入力ブリッジ（STM32F411CE）側の実装は **[`mxc-03-usb-bridge`](https://github.com/luukmir/mxc-03-usb-bridge)** リポジトリにあります。
 
 ---
 
@@ -20,12 +20,12 @@
 2. **2 マイコン間 I2S 接続の位相・ビットずれ防止（独自 LinkSync プロトコル）**
    - I2S Slave TX（F411）↔ SAI Slave RX（H723）は起動順やクロック投入タイミングによって 1 ビット／1 フレームずれて爆音ノイズになる問題があります。
    - そこで `H723_READY_OUT` (`PF7`) / `F411_READY_IN` (`PF8`) の 2 線ハンドシェイクと **L/R 独立の同期用ダミーパターン（L: `0x96A5` / R: `0x5A69`）** を導入し、8 ブロック連続一致でビットずれ・L/R 反転がないことを確認したのち、実音声への切替完了を待ってから 20 ms フェードインで開くことで、起動順を問わず無ノイズで接続できます。
-3. **リアルタイム DSP（C++17 / CMSIS-DSP / ロックフリー設計）**
-   - 48 kHz / 1 ms（48 フレーム）ブロック単位で 32-bit float 内部処理を実行。
-   - USB 受信割り込みと SAI DMA 割り込み間のデータ受け渡しは `std::atomic` ベースの **ロックフリー・リングバッファ** (`AudioRingBuffer`) を使用し、割り込み禁止区間を最小化しています。
-   - 拡張可能な 5 スロット・エフェクトチェーン（抽象基底クラス `Effector`）を設計し、現在は **Bass Preamp（2 バンド・シェルフ EQ）** と **Auto-Wah（エンベロープ追従フィルタ）** を実装しています。
+3. **リアルタイム DSP（C++14 / CMSIS-DSP / ロックフリー設計）**
+   - 48 kHz / 1 ms（48 フレーム）ブロック単位で 32-bit float 内部処理を実行し、出力前に `[-1.0f, 1.0f]` クランプと NaN ガードで安全に int32 へ変換します。
+   - USB 受信割り込みと SAI DMA 割り込み間のデータ受け渡しは `std::atomic` ベースの **オーバーフロー保護付きロックフリー・リングバッファ** (`AudioRingBuffer`) を使用し、割り込み優先度もオーディオ DMA (`1–2`) > USB (`3`) > SysTick (`10`) > UI (`12–15`) へ階層化しています。
+   - 拡張可能な 5 スロット・エフェクトチェーン（抽象基底クラス `Effector`）を設計し、現在は **Bass Preamp（2 バンド・シェルフ EQ）** と **Auto-Wah（ステレオ対応エンベロープ追従フィルタ）** を実装しています。
 4. **OLED UI と PC 上のリアルタイムシミュレータ**
-   - 128×64 モノクロ VRAM（1 bpp ページ構成）を描画エンジン (`Display`) で生成し、実機 OLED 実装に先立って UART 経由で PC 上の Python (`Simulation/oled_simulator.py`) にライブ表示・キーボード操作できる開発環境を構築しています。
+   - 128×64 モノクロ VRAM（1 bpp ページ構成）を描画エンジン (`Display`) で生成し、実機 OLED 実装に先立って UART 非同期割り込み送信 (`HAL_UART_Transmit_IT`) 経由で PC 上の Python (`Simulation/oled_simulator.py`) にライブ表示・キーボード操作できる開発環境を構築しています。
 
 ---
 
@@ -33,38 +33,47 @@
 
 ```mermaid
 flowchart LR
-    subgraph Hosts["USB ホスト機器 (最大 3 系統)"]
-        H1["PC / Mac (Main USB)"]
-        H2["iPhone / iPad / Console (Front USB)"]
-        H3["増設 USB ホスト (Rear USB / 予定)"]
+    subgraph Inputs["入力 (4 系統)"]
+        IN_ADC["1. 楽器入力 (外部 ADC: I1 / I2)"]
+        IN_MAIN["2. Main USB ホスト (PC / Mac)"]
+        IN_FRONT["3. Front USB ホスト (スマホ / Console)"]
+        IN_REAR["4. Rear USB ホスト (増設機器)"]
     end
 
-    subgraph Bridges["USB-I2S ブリッジ (STM32F411CE)"]
-        F4_1["USB-I2S_Bridge #1<br/>UAC1.0 Async → I2S Slave TX<br/>TIM3 で LRCLK 計測"]
-        F4_2["USB-I2S_Bridge #2<br/>(増設スロット)"]
+    subgraph Bridges["サブ USB-I2S ブリッジ (F411 x 2台 / 1台1USB)"]
+        F4_FRONT["F411 Bridge #1 (mxc-03-usb-bridge) — UAC1.0 Async → I2S Slave TX"]
+        F4_REAR["F411 Bridge #2 (mxc-03-usb-bridge) — UAC1.0 Async → I2S Slave TX"]
     end
 
-    subgraph H723["メイン機: MXC-03 (STM32H723ZG @ 550 MHz)"]
-        USB_M["USB_OTG_HS (FSモード)<br/>UAC1.0 Async + Feedback<br/>TIM4 で LRCLK 計測"]
-        RB["AudioRingBuffer<br/>(Lock-Free, 2048 samples)"]
-        SAI4A["SAI4_A (Master RX, 32bit)<br/>MCLK/FS/SCK マスター生成"]
-        SAI1A["SAI1_A (Slave RX, 16bit ext)<br/>SAI4 外部同期 + LinkSync"]
-        SAI1B["SAI1_B (Slave RX, 16bit ext)<br/>SAI4 外部同期"]
-        DSP["DSP & 6ch デジタルミキサー<br/>32-bit float / 48 kHz / 1ms block<br/>ADC → FX Chain → USB Mix → Master"]
-        SAI4B["SAI4_B (Slave TX, 32bit)<br/>SAI4_A 同期出力"]
-        UI["UI / 入力制御<br/>TIM3 エンコーダ + Button + UART"]
+    subgraph H723["メイン機: mxc-03-dsp (STM32H723ZG @ 550 MHz)"]
+        SAI4A["SAI4_A (Master RX / 48kHz クロック親)"]
+        FX["FX Chain (BassPreAmp / AutoWah)"]
+        USB_M["USB_OTG_HS (UAC 1.0 Async + TIM4 Feedback)"]
+        RB["AudioRingBuffer (Lock-Free / Overrun保護)"]
+        SAI1A["SAI1_A (Slave RX + LinkSync)"]
+        SAI1B["SAI1_B (Slave RX / SAI4同期)"]
+        MIX["6ch デジタルミキサー & Master (float32 / 1ms / 出力クランプ)"]
+        SAI4B["SAI4_B (Slave TX, 32bit)"]
+        UI["UI / 入力制御 (TIM3 + Button + USART3 IT)"]
     end
 
-    ADC["外部 ADC (楽器入力 I1 / I2)"] --> SAI4A
-    H1 <-->|"USB Audio + Feedback"| USB_M
-    USB_M --> RB --> DSP
-    H2 <-->|"USB Audio + Feedback"| F4_1
-    F4_1 -->|"I2S SD + READY GPIO"| SAI1A --> DSP
-    H3 -.->|"USB"| F4_2 -.->|"I2S SD"| SAI1B --> DSP
-    SAI4A --> DSP --> SAI4B --> DAC["外部 DAC / モニター出力 (MN)"]
-    SAI4A -.->|"MCLK / FS(48kHz) / SCK 供給"| F4_1
-    UI <-->|"128x64 VRAM / コマンド (UART)"| SIM["PC OLED Simulator<br/>(Python / Pygame)"]
+    subgraph Outputs["出力"]
+        OUT_DAC["外部 DAC / モニター出力 (MN)"]
+        OUT_REC["Main USB 録音出力 (予定: UAC 2.0)"]
+        OUT_OLED["OLED / PC Simulator (USART3 115200bps)"]
+    end
+
+    IN_ADC -->|"I2S 32bit (直結)"| SAI4A --> FX --> MIX
+    IN_MAIN -->|"USB Audio + Feedback (直結)"| USB_M --> RB --> MIX
+    IN_FRONT -->|"USB Audio + Feedback"| F4_FRONT -->|"I2S + LinkSync (SAI4クロック同期)"| SAI1A --> MIX
+    IN_REAR -->|"USB Audio + Feedback"| F4_REAR -->|"I2S (SAI4クロック同期)"| SAI1B --> MIX
+
+    MIX --> SAI4B -->|"I2S 32bit"| OUT_DAC
+    MIX -.->|"双方向化予定"| OUT_REC
+    UI -->|"128x64 VRAM 非同期送信 / コマンド受信"| OUT_OLED
 ```
+
+> ※ サブ機の F411 ブリッジ（`mxc-03-usb-bridge`）は **1 台につき USB ホスト 1 系統** を受け持つ構成（Front 用・Rear 用の計 2 台）で、Main USB と外部 ADC は H723 へ直結します。`SAI4_A` が生成するマスタークロック（MCLK / LRCLK 48 kHz / BCLK）を外部 ADC・外部 DAC・2 台の F411 へ分配し、全系統を単一クロックドメイン上で同期しています。
 
 ---
 
@@ -80,7 +89,7 @@ flowchart LR
 | **オーディオクロック** | **12.288 MHz**（PLL3: M=5, N=192, P=25 → 256 × 48 kHz） |
 | **USB クロック** | 48 MHz（内蔵 HSI48 → `USB_OTG_HS` 内蔵 FS PHY 使用） |
 | **メモリ** | Flash 1 MB / ITCM 64 KB / DTCM 128 KB / RAM_D1 320 KB / RAM_D2 32 KB / RAM_D3 (`.sram4`) 16 KB |
-| **開発言語・環境** | C++17（アプリ・DSP・UI）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0、GNU Tools for STM32 12.3 |
+| **開発言語・環境** | C++14（アプリ・DSP・UI）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0、GNU Tools for STM32 12.3 |
 | **DSP ライブラリ** | ARM CMSIS-DSP（`arm_biquad_cascade_df1_f32` 等） |
 
 ### オーディオ・USB 仕様
@@ -120,24 +129,28 @@ flowchart LR
 MXC-03/
 ├── Core/
 │   ├── Inc/
-│   │   ├── audio_system.hpp        # オーディオ設定、DMAバッファ宣言、Mixer状態
-│   │   ├── audio_ring_buffer.hpp   # std::atomic ロックフリー・リングバッファ
+│   │   ├── audio_system.hpp        # オーディオ設定、変換/クランプ、DMAバッファ宣言、Mixer状態
+│   │   ├── audio_ring_buffer.hpp   # std::atomic ロックフリー・リングバッファ (オーバーラン保護付き)
+│   │   ├── audio_pipeline.hpp      # 1 ms オーディオブロック処理・ミキシングパイプライン
+│   │   ├── link_sync.hpp           # F411 間 I2S LinkSync 受信ハンドシェイク・フェードイン制御
 │   │   ├── effector.hpp            # エフェクター抽象基底クラス
 │   │   ├── effects_chain.hpp       # 5スロット・エフェクトチェーン管理
 │   │   ├── bass_preamp.hpp         # 2バンド・ベースプリアンプ (Low/High Shelf)
 │   │   ├── auto_wah.hpp            # エンベロープ追従オートワウ
-│   │   ├── display_engine.hpp      # 128x64 1bpp VRAM 描画・UART 転送
+│   │   ├── display_engine.hpp      # 128x64 1bpp VRAM 描画・非同期 UART 転送
 │   │   ├── font5x7_ascii.hpp       # 5x7 ASCII ビットマップフォント
 │   │   ├── ui_controller.hpp       # 3モード UI ステートマシン
 │   │   └── ui_input_manager.hpp    # TIM3 エンコーダ / ボタン / UART 入力統合
 │   └── Src/
-│       ├── main.cpp                # ペリフェラル初期化、SAI DMA 処理、LinkSync
+│       ├── main.cpp                # ペリフェラル初期化、NVIC 優先度設定、HAL コールバック配線
 │       ├── audio_system.cpp        # DMAバッファ (.sram4配置含む)・リングバッファ実体
+│       ├── audio_pipeline.cpp      # ADC → FX → 3系統 USB ミックス → 出力クランプ処理
+│       ├── link_sync.cpp           # LinkSync 3状態ハンドシェイク・切断監視
 │       ├── effects_chain.cpp       # エフェクトチェーン実行
 │       ├── bass_preamp.cpp         # CMSIS-DSP Biquad 係数計算・フィルタ処理
-│       ├── auto_wah.cpp            # エンベロープ検出・動的フィルタ更新
-│       ├── display_engine.cpp      # 描画プリミティブ実装
-│       ├── ui_controller.cpp       # メーター描画・ゲイン調整コマンド処理
+│       ├── auto_wah.cpp            # ステレオ対応エンベロープ検出・動的フィルタ更新
+│       ├── display_engine.cpp      # 描画プリミティブ・HAL_UART_Transmit_IT 転送管理
+│       ├── ui_controller.cpp       # テーブル駆動メーター描画・ゲイン調整コマンド処理
 │       └── ui_input_manager.cpp    # 入力ポーリング・長押し判定
 ├── Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/
 │   ├── Inc/usbd_audio.h            # UAC 1.0 定義（非同期 Feedback 拡張）
@@ -155,18 +168,18 @@ MXC-03/
 
 ## リアルタイム処理フロー
 
-1. **割り込み駆動のオーディオパイプライン（1 ms 周期）**
-   - `SAI4_Block_A`（ADC 受信）の BDMA Half/Full 完了コールバック（`HAL_SAI_RxHalfCpltCallback` / `HAL_SAI_RxCpltCallback`）を基準に、48 フレーム（1 ms）ごとに `handleAudioBlock()` を実行します。
+1. **割り込み駆動のオーディオパイプライン（1 ms 周期 / 最優先）**
+   - `SAI4_Block_A`（ADC 受信）の BDMA Half/Full 完了コールバック（`HAL_SAI_RxHalfCpltCallback` / `HAL_SAI_RxCpltCallback`）から `AudioPipeline::onMainAdcHalfComplete()` / `onMainAdcFullComplete()` を呼び出し、48 フレーム（1 ms）単位で処理を実行します。
    - 処理順：
      1. ADC 入力（`I1` / `I2`）を 32-bit int → float 変換＆ゲイン適用
-     2. `processFX()` で有効なエフェクトチェーンを通過（楽器入力のみに適用）
+     2. `FX::processChain()` で有効なエフェクトチェーンを通過（楽器入力のみに適用）
      3. `mixMainUSBAudio()` で `mainUSBRxBuffer`（H723 USB）を加算
-     4. `mixFrontUSBAudio()` で `frontUSBRxBuffer`（F411 I2S、LinkSync 確立時のみ＋フェードイン）を加算
-     5. `mixRearUSBAudio()` で `rearUSBRxBuffer`（増設 I2S）を加算
-     6. `processOutput()` でマスターゲイン適用・32-bit 飽和演算 (`__SSAT`) して `monitorTxBuffer`（`SAI4_Block_B`）へ出力
+     4. `mixFrontUSBAudio()` で `frontUSBRxBuffer`（F411 #1 I2S、LinkSync 確立時のみ＋20 ms フェードイン）を加算
+     5. `mixRearUSBAudio()` で `rearUSBRxBuffer`（F411 #2 I2S）を加算
+     6. `processOutput()` でマスターゲイン適用・`[-1.0f, 1.0f]` クランプ＋NaN ガード後に int32 変換して `monitorTxBuffer`（`SAI4_Block_B`）へ出力
 2. **メインループ（非リアルタイム処理）**
-   - `F411_READY_IN` の監視と切断時のバッファクリア／LinkSync リセット
-   - `UiInput::processLoop()` によるロータリーエンコーダ・ボタン長押し処理および必要時の画面再描画
+   - `LinkSync::pollDisconnect()` による `F411_READY_IN` 監視と切断時のバッファクリア／ロック解除
+   - `UiInput::processLoop()` によるロータリーエンコーダ・ボタン長押し処理、必要時の画面再描画、および非ブロッキング UART 送信 (`Display::processPendingTx()`)
 
 ---
 
@@ -195,8 +208,10 @@ python oled_simulator.py
 ## 既知の課題・今後の予定
 
 - [x] **#001 Apple デバイスで最初の 1 回のみ再生できない問題** — `SET_INTERFACE(1, 1)` での即時 Feedback プライミング、全フレーム再投入、UAC 1.0 ディスクリプタ修正により解消（F411 にて実機検証済み・H723 へ同一実装を反映済み）。
-- [ ] **#002 PS4 / Nintendo Switch などのコンソール機が USB Feedback に非対応な問題** — コンソール接続を集約する F411 側で、Feedback 未回収ホストを自動判定してソフト側レート追従（微小リサンプリング等）を行う対策を検討中。
-- [ ] **#003 録音デバイス（USB Audio IN）対応** — メイン機（H723）側での双方向オーディオ化（UAC 1.0 拡張または TinyUSB による UAC 2.0 化を検討中）。
+- [x] **#004 オーディオ出力クリッピング保護・リングバッファ保護・割り込み優先度整理・UART 非ブロッキング化** — 完了。
+- [x] **#005 `main.cpp` モジュール分割・UI テーブル駆動化・DSP 細部と未使用コード整理** — 完了。
+- [ ] **#003 / #006 録音デバイス（USB Audio IN）対応 & TinyUSB (UAC 2.0) 移行** — メイン機（H723）側の USB スタックを TinyUSB (UAC 2.0) へ移行し、再生＋録音の双方向オーディオを実現予定。
+- [ ] **#002 PS4 / Nintendo Switch などのコンソール機が USB Feedback に非対応な問題** — コンソール接続を集約する F411 (`mxc-03-usb-bridge`) 側で、Feedback 未回収ホストを自動判定してソフト側レート追従を行う対策を予定。
 - [ ] 実機 OLED ディスプレイ接続およびエフェクトパラメータの UI 操作対応。
 
 ---
