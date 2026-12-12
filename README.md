@@ -105,7 +105,7 @@ flowchart LR
 | **USB Audio 規格** | **UAC 1.0 Full-Duplex Asynchronous**（48 kHz / 16-bit / Stereo 再生＋録音、Full-Speed、VID `0x0483` / PID `0x5731`） |
 | **USB エンドポイント** | `0x01` Speaker ISO OUT (196 B) / `0x81` Explicit Feedback ISO IN (3 B, 10.14 形式, `bRefresh = 0`) / `0x82` Mic ISO IN (196 B, 47–49 frames 動的制御) |
 | **USB 音量・ミュート** | Speaker / Mic 独立 Feature Unit（`-80.0 dB`〜`0.0 dB`、0.5 dB 刻み、Master / L / R 対応） |
-| **Main USB ソフトウェア ASRC** | `AudioResampler::Controller`（F411 と共通モジュール）<br/>- Feedback 対応ホスト: ビットパーフェクト・バイパス（`mode = 1: FeedbackLocked`）<br/>- Feedback 非対応ホスト: 2 段階自動判別（`mode = 2: AsrcNoFbPoll` / `mode = 3: AsrcFbIgnored`）→ 4 点 3 次 Hermite 補間＋臨界減衰 PI 制御（±1.5%） |
+| **Main USB ソフトウェア ASRC** | `AudioResampler::Controller`（F411 と共通モジュール）<br/>- Feedback 対応ホスト: ビットパーフェクト・バイパス（`mode = 1: FeedbackLocked`）<br/>- Feedback 非対応ホスト: 2 段階自動判別（`mode = 2: AsrcNoFbPoll` / `mode = 3: AsrcFbIgnored`: `|err| > 224` かつ 100 ms 窓非収束 400 ms で OS バースト誤爆を防止）→ 4 点 3 次 Hermite 補間＋臨界減衰 PI 制御（±1.5%） |
 | **録音ソース選択** | `AudioPipeline::RecordSource` — デフォルト: `AdcPostFx`（ADC 楽器入力＋FX 適用後）、将来切替: `MasterLoopback`（マスターミックス） |
 | **DMA 構成** | SAI4_A / SAI4_B: **BDMA** Ch0/Ch1（Circular、`.sram4` 配置）<br/>SAI1_A / SAI1_B: **DMA1** Stream0/Stream1（Circular） |
 | **エフェクトチェーン** | 最大 5 スロット（`FX::MaxChainCount = 5`）、スロット別バイパス対応<br/>- Slot 0: **BassPreAmp**（Low Shelf 60 Hz / High Shelf 4 kHz、最大 +18 dB、デフォルト ON）<br/>- Slot 1: **AutoWah**（エンベロープ追従 Biquad、150–6000 Hz、デフォルトバイパス） |
