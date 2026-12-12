@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "stm32h7xx_hal.h"
 #include <array>
 #include <cstdint>
 
@@ -66,7 +67,24 @@ void drawChar(int x, int y, char c);
 void drawString(int x, int y, const char *str);
 
 /**
- * @brief Update the physical display from VRAM
+ * @brief Queue a non-blocking physical display update from VRAM.
  */
 void updateDisplay();
+
+/**
+ * @brief Trigger a deferred display transfer once UART TX becomes idle.
+ */
+void processPendingTx();
+
+/**
+ * @brief Notify the display engine that a UART TX interrupt transfer finished.
+ * @param huart UART handle passed from HAL_UART_TxCpltCallback.
+ */
+void onUartTxComplete(UART_HandleTypeDef *huart);
+
+/**
+ * @brief Recover display TX state if a UART error occurs.
+ * @param huart UART handle passed from HAL_UART_ErrorCallback.
+ */
+void onUartError(UART_HandleTypeDef *huart);
 } // namespace Display
