@@ -37,7 +37,8 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 namespace LinkSync {
-constexpr uint16_t DummyPatternWord{0x96A5};
+constexpr uint16_t DummyPatternLeft{0x96A5};
+constexpr uint16_t DummyPatternRight{0x5A69};
 constexpr uint32_t StableBlocksRequired{8};
 constexpr uint32_t LockCheckWords{32};
 constexpr uint32_t FrontUsbFadeInFrames{AudioConfig::SampleRate / 50U};
@@ -69,6 +70,7 @@ TIM_HandleTypeDef htim4;
 /* USER CODE BEGIN PV */
 extern UART_HandleTypeDef hcom_uart[];
 volatile uint32_t gFrontUsbStableBlocks{0};
+volatile uint32_t gFrontUsbReadyAsserted{0};
 volatile uint32_t gFrontUsbLockAcquired{0};
 volatile uint32_t gF411ReadyWasAsserted{0};
 volatile uint32_t gFrontUsbFadeFrameIndex{0};
@@ -110,6 +112,7 @@ static bool isF411ReadyAsserted() {
 
 static void clearFrontUsbLockState() {
   gFrontUsbStableBlocks = 0;
+  gFrontUsbReadyAsserted = 0;
   gFrontUsbLockAcquired = 0;
   gFrontUsbFadeFrameIndex = 0;
   gFrontUsbFadeActive = 0;
@@ -126,10 +129,13 @@ static bool isDummyPatternStable(uint32_t start) {
       (LinkSync::LockCheckWords < maxWords) ? LinkSync::LockCheckWords
                                             : maxWords;
 
-  for (uint32_t i = 0; i < wordsToCheck; ++i) {
-    const uint16_t sample =
+  for (uint32_t i = 0; i + 1U < wordsToCheck; i += 2U) {
+    const uint16_t leftSample =
         static_cast<uint16_t>(frontUSBRxBuffer[start + i] & 0xFFFF);
-    if (sample != LinkSync::DummyPatternWord) {
+    const uint16_t rightSample =
+        static_cast<uint16_t>(frontUSBRxBuffer[start + i + 1U] & 0xFFFF);
+    if (leftSample != LinkSync::DummyPatternLeft ||
+        rightSample != LinkSync::DummyPatternRight) {
       return false;
     }
   }
@@ -137,9 +143,44 @@ static bool isDummyPatternStable(uint32_t start) {
   return true;
 }
 
+static bool hasAnyDummyPatternPair(uint32_t start) {
+  const uint32_t maxWords = AudioConfig::DMABufferSize - start;
+  const uint32_t wordsToCheck =
+      (AudioConfig::SamplesPerBlock < maxWords) ? AudioConfig::SamplesPerBlock
+                                                : maxWords;
+
+  for (uint32_t i = 0; i + 1U < wordsToCheck; i += 2U) {
+    const uint16_t leftSample =
+        static_cast<uint16_t>(frontUSBRxBuffer[start + i] & 0xFFFF);
+    const uint16_t rightSample =
+        static_cast<uint16_t>(frontUSBRxBuffer[start + i + 1U] & 0xFFFF);
+    if (leftSample == LinkSync::DummyPatternLeft &&
+        rightSample == LinkSync::DummyPatternRight) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 static void analyzeFrontUsbBlock(uint32_t start) {
   if (!isF411ReadyAsserted()) {
     clearFrontUsbLockState();
+    return;
+  }
+
+  if (gFrontUsbLockAcquired != 0U) {
+    return;
+  }
+
+  if (gFrontUsbReadyAsserted != 0U) {
+    // Wait until F411 has switched out of the dummy sync pattern completely
+    // so no dummy DC samples leak into the fade-in start.
+    if (!hasAnyDummyPatternPair(start)) {
+      gFrontUsbFadeFrameIndex = 0;
+      gFrontUsbFadeActive = 1;
+      gFrontUsbLockAcquired = 1;
+    }
     return;
   }
 
@@ -154,12 +195,8 @@ static void analyzeFrontUsbBlock(uint32_t start) {
   }
 
   if (gFrontUsbStableBlocks >= LinkSync::StableBlocksRequired) {
-    if (gFrontUsbLockAcquired == 0U) {
-      gFrontUsbFadeFrameIndex = 0;
-      gFrontUsbFadeActive = 1;
-      gFrontUsbLockAcquired = 1;
-      setH723Ready(true);
-    }
+    gFrontUsbReadyAsserted = 1;
+    setH723Ready(true);
   }
 }
 
@@ -281,7 +318,8 @@ int main(void)
         clearFrontUsbRxBuffer();
       }
 
-      if (gFrontUsbLockAcquired != 0U || gFrontUsbStableBlocks != 0U) {
+      if (gFrontUsbLockAcquired != 0U || gFrontUsbReadyAsserted != 0U ||
+          gFrontUsbStableBlocks != 0U) {
         clearFrontUsbLockState();
       }
     }
