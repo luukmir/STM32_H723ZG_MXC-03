@@ -22,9 +22,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "audio_pipeline.hpp"
 #include "audio_system.hpp"
 #include "display_engine.hpp"
 #include "effects_chain.hpp"
+#include "link_sync.hpp"
 #include "ui_controller.hpp"
 #include "ui_input_manager.hpp"
 
@@ -37,14 +39,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-namespace LinkSync {
-constexpr uint16_t DummyPatternLeft{0x96A5};
-constexpr uint16_t DummyPatternRight{0x5A69};
-constexpr uint32_t StableBlocksRequired{8};
-constexpr uint32_t LockCheckWords{32};
-constexpr uint32_t FrontUsbFadeInFrames{AudioConfig::SampleRate / 50U};
-}
-
 namespace IrqPriority {
 // NVIC PriorityGroup 4: 0 (highest) .. 15 (lowest)
 constexpr uint32_t AudioMainDma{1U}; // BDMA (SAI4A/B) & SAI4
@@ -80,18 +74,6 @@ TIM_HandleTypeDef htim4;
 
 /* USER CODE BEGIN PV */
 extern UART_HandleTypeDef hcom_uart[];
-volatile uint32_t gFrontUsbStableBlocks{0};
-volatile uint32_t gFrontUsbReadyAsserted{0};
-volatile uint32_t gFrontUsbLockAcquired{0};
-volatile uint32_t gF411ReadyWasAsserted{0};
-volatile uint32_t gFrontUsbFadeFrameIndex{0};
-volatile uint32_t gFrontUsbFadeActive{0};
-volatile uint32_t g_debug_samples_in = 0;
-volatile uint32_t g_debug_samples_out = 0;
-volatile uint32_t g_debug_dma_half_callbacks = 0;
-volatile uint32_t g_debug_dma_full_callbacks = 0;
-
-volatile uint32_t debug{0};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -127,106 +109,6 @@ static void configureInterruptPriorities() {
   HAL_NVIC_EnableIRQ(USART3_IRQn);
 
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, IrqPriority::UiButton, 0);
-}
-
-static void setH723Ready(bool active) {
-  HAL_GPIO_WritePin(H723_READY_OUT_GPIO_Port, H723_READY_OUT_Pin,
-                    active ? GPIO_PIN_SET : GPIO_PIN_RESET);
-}
-
-static bool isF411ReadyAsserted() {
-  return HAL_GPIO_ReadPin(F411_READY_IN_GPIO_Port, F411_READY_IN_Pin) ==
-         GPIO_PIN_SET;
-}
-
-static void clearFrontUsbLockState() {
-  gFrontUsbStableBlocks = 0;
-  gFrontUsbReadyAsserted = 0;
-  gFrontUsbLockAcquired = 0;
-  gFrontUsbFadeFrameIndex = 0;
-  gFrontUsbFadeActive = 0;
-  setH723Ready(false);
-}
-
-static void clearFrontUsbRxBuffer() {
-  std::fill(frontUSBRxBuffer.begin(), frontUSBRxBuffer.end(), 0);
-}
-
-static bool isDummyPatternStable(uint32_t start) {
-  const uint32_t maxWords = AudioConfig::DMABufferSize - start;
-  const uint32_t wordsToCheck =
-      (LinkSync::LockCheckWords < maxWords) ? LinkSync::LockCheckWords
-                                            : maxWords;
-
-  for (uint32_t i = 0; i + 1U < wordsToCheck; i += 2U) {
-    const uint16_t leftSample =
-        static_cast<uint16_t>(frontUSBRxBuffer[start + i] & 0xFFFF);
-    const uint16_t rightSample =
-        static_cast<uint16_t>(frontUSBRxBuffer[start + i + 1U] & 0xFFFF);
-    if (leftSample != LinkSync::DummyPatternLeft ||
-        rightSample != LinkSync::DummyPatternRight) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-static bool hasAnyDummyPatternPair(uint32_t start) {
-  const uint32_t maxWords = AudioConfig::DMABufferSize - start;
-  const uint32_t wordsToCheck =
-      (AudioConfig::SamplesPerBlock < maxWords) ? AudioConfig::SamplesPerBlock
-                                                : maxWords;
-
-  for (uint32_t i = 0; i + 1U < wordsToCheck; i += 2U) {
-    const uint16_t leftSample =
-        static_cast<uint16_t>(frontUSBRxBuffer[start + i] & 0xFFFF);
-    const uint16_t rightSample =
-        static_cast<uint16_t>(frontUSBRxBuffer[start + i + 1U] & 0xFFFF);
-    if (leftSample == LinkSync::DummyPatternLeft &&
-        rightSample == LinkSync::DummyPatternRight) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-static void analyzeFrontUsbBlock(uint32_t start) {
-  if (!isF411ReadyAsserted()) {
-    clearFrontUsbLockState();
-    return;
-  }
-
-  if (gFrontUsbLockAcquired != 0U) {
-    return;
-  }
-
-  if (gFrontUsbReadyAsserted != 0U) {
-    // Wait until F411 has switched out of the dummy sync pattern completely
-    // so no dummy DC samples leak into the fade-in start.
-    if (!hasAnyDummyPatternPair(start)) {
-      gFrontUsbFadeFrameIndex = 0;
-      gFrontUsbFadeActive = 1;
-      gFrontUsbLockAcquired = 1;
-    }
-    return;
-  }
-
-  const bool isStableBlock = isDummyPatternStable(start);
-
-  if (isStableBlock) {
-    if (gFrontUsbStableBlocks < LinkSync::StableBlocksRequired) {
-      ++gFrontUsbStableBlocks;
-    }
-  } else {
-    gFrontUsbStableBlocks = 0;
-  }
-
-  if (gFrontUsbStableBlocks >= LinkSync::StableBlocksRequired) {
-    gFrontUsbReadyAsserted = 1;
-    setH723Ready(true);
-  }
 }
 
 /* USER CODE END 0 */
@@ -283,7 +165,7 @@ int main(void)
   auto *pFrontUSBRx{reinterpret_cast<uint8_t *>(frontUSBRxBuffer.data())};
   auto *pRearUSBRx{reinterpret_cast<uint8_t *>(rearUSBRxBuffer.data())};
 
-  setH723Ready(false);
+  LinkSync::initialize();
 
   // Arm SAI1 RX first so H723 is ready to capture immediately when F411 starts.
   if (HAL_SAI_Receive_DMA(&hsai_BlockA1, pFrontUSBRx,
@@ -337,24 +219,10 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   configureInterruptPriorities();
   UiInput::initialize(htim3, hcom_uart[COM1]);
-  gF411ReadyWasAsserted = isF411ReadyAsserted() ? 1U : 0U;
+  LinkSync::syncInitialReadyState();
 
   while (1) {
-    const bool isReadyNow = isF411ReadyAsserted();
-    if (!isReadyNow) {
-      if (gF411ReadyWasAsserted != 0U) {
-        clearFrontUsbRxBuffer();
-      }
-
-      if (gFrontUsbLockAcquired != 0U || gFrontUsbReadyAsserted != 0U ||
-          gFrontUsbStableBlocks != 0U) {
-        clearFrontUsbLockState();
-      }
-    }
-    gF411ReadyWasAsserted = isReadyNow ? 1U : 0U;
-
-    debug = (int32_t)mainUSBRxBuffer.getAvailableFrames();
-
+    LinkSync::pollDisconnect();
     UiInput::processLoop();
     /* USER CODE END WHILE */
 
@@ -741,155 +609,21 @@ int32_t mainUSBRxBufferGetAvailableFrames(void) {
   return (int32_t)mainUSBRxBuffer.getAvailableFrames();
 }
 
-static void processADCMonoLeftChannelInput(uint32_t start,
-                                                  uint32_t numFrames) {
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    float32_t leftSample{static_cast<float32_t>(ADCRxBuffer[i]) *
-                         Audio::Convert::Int32ToFloat};
-    Mixer::chLeft[j] = leftSample * Mixer::param.gainADCLeft;
-    Mixer::chRight[j] = leftSample * Mixer::param.gainADCLeft;
-  }
-}
-
-static void processADCMonoRightChannelInput(uint32_t start,
-                                                   uint32_t numFrames) {
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    float32_t rightSample{static_cast<float32_t>(ADCRxBuffer[i + 1]) *
-                          Audio::Convert::Int32ToFloat};
-    Mixer::chLeft[j] += rightSample * Mixer::param.gainADCRight;
-    Mixer::chRight[j] += rightSample * Mixer::param.gainADCRight;
-  }
-}
-
-[[maybe_unused]] static void processADCStereoInput(uint32_t start,
-                                                   uint32_t numFrames) {
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    float32_t leftSample{static_cast<float32_t>(ADCRxBuffer[i]) *
-                         Audio::Convert::Int32ToFloat};
-    float32_t rightSample{static_cast<float32_t>(ADCRxBuffer[i + 1]) *
-                          Audio::Convert::Int32ToFloat};
-
-    Mixer::chLeft[j] = leftSample * Mixer::param.gainADCLeft;
-    Mixer::chRight[j] = rightSample * Mixer::param.gainADCRight;
-  }
-}
-
-static void processFX(uint32_t numFrames) {
-  for (uint32_t i = 0; i < FX::MaxChainCount; ++i) {
-    if (FX::effectChain[i] != nullptr && !FX::isBypassed[i]) {
-      FX::effectChain[i]->process(Mixer::chLeft.data(), Mixer::chRight.data(),
-                                  numFrames);
-    }
-  }
-}
-
-static void mixMainUSBAudio(uint32_t numFrames, uint32_t numSamples) {
-  static std::array<int16_t, AudioConfig::FramesPerBlock * 2> usbTemp;
-
-  std::fill(usbTemp.begin(), usbTemp.end(), 0);
-  mainUSBRxBuffer.read(usbTemp.data(), numSamples);
-  g_debug_samples_out += numSamples;
-
-  for (uint32_t j = 0; j < numFrames; ++j) {
-    float32_t usbLeft =
-        static_cast<float32_t>(usbTemp[j * 2]) * Audio::Convert::Int16ToFloat;
-    float32_t usbRight = static_cast<float32_t>(usbTemp[j * 2 + 1]) *
-                         Audio::Convert::Int16ToFloat;
-    Mixer::chLeft[j] += usbLeft * Mixer::param.gainMainUSB;
-    Mixer::chRight[j] += usbRight * Mixer::param.gainMainUSB;
-  }
-}
-
-static void mixFrontUSBAudio(uint32_t start, uint32_t numFrames) {
-  if (gFrontUsbLockAcquired == 0U) {
-    return;
-  }
-
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    int16_t usbLeftRaw = static_cast<int16_t>(frontUSBRxBuffer[i] & 0xFFFF);
-    int16_t usbRightRaw =
-        static_cast<int16_t>(frontUSBRxBuffer[i + 1] & 0xFFFF);
-    float32_t usbLeft =
-        static_cast<float32_t>(usbLeftRaw) * Audio::Convert::Int16ToFloat;
-    float32_t usbRight =
-        static_cast<float32_t>(usbRightRaw) * Audio::Convert::Int16ToFloat;
-
-    float32_t fadeGain{1.0f};
-    if (gFrontUsbFadeActive != 0U) {
-      if (gFrontUsbFadeFrameIndex < LinkSync::FrontUsbFadeInFrames) {
-        fadeGain = static_cast<float32_t>(gFrontUsbFadeFrameIndex) /
-                   static_cast<float32_t>(LinkSync::FrontUsbFadeInFrames);
-        ++gFrontUsbFadeFrameIndex;
-      } else {
-        gFrontUsbFadeActive = 0U;
-      }
-    }
-
-    Mixer::chLeft[j] += usbLeft * Mixer::param.gainFrontUSB * fadeGain;
-    Mixer::chRight[j] += usbRight * Mixer::param.gainFrontUSB * fadeGain;
-  }
-}
-
-static void mixRearUSBAudio(uint32_t start, uint32_t numFrames) {
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    int16_t usbLeftRaw = static_cast<int16_t>(rearUSBRxBuffer[i] & 0xFFFF);
-    int16_t usbRightRaw =
-        static_cast<int16_t>(rearUSBRxBuffer[i + 1] & 0xFFFF);
-    float32_t usbLeft =
-        static_cast<float32_t>(usbLeftRaw) * Audio::Convert::Int16ToFloat;
-    float32_t usbRight =
-        static_cast<float32_t>(usbRightRaw) * Audio::Convert::Int16ToFloat;
-
-    Mixer::chLeft[j] += usbLeft * Mixer::param.gainRearUSB;
-    Mixer::chRight[j] += usbRight * Mixer::param.gainRearUSB;
-  }
-}
-
-static void processOutput(uint32_t start, uint32_t numFrames) {
-  for (uint32_t i = start, j = 0; j < numFrames; ++j, i += 2) {
-    const float32_t leftOut{
-        Audio::Convert::clampSample(Mixer::chLeft[j] * Mixer::param.gainMaster)};
-    const float32_t rightOut{
-        Audio::Convert::clampSample(Mixer::chRight[j] * Mixer::param.gainMaster)};
-
-    monitorTxBuffer[i] =
-        static_cast<int32_t>(leftOut * Audio::Convert::FloatToInt32);
-    monitorTxBuffer[i + 1] =
-        static_cast<int32_t>(rightOut * Audio::Convert::FloatToInt32);
-  }
-}
-
-static void handleAudioBlock(uint32_t start, uint32_t end) {
-  const uint32_t numSamples{end - start};
-  const uint32_t numFrames{numSamples / 2};
-
-  processADCMonoLeftChannelInput(start, numFrames);
-  processADCMonoRightChannelInput(start, numFrames);
-  processFX(numFrames);
-  mixMainUSBAudio(numFrames, numSamples);
-  mixFrontUSBAudio(start, numFrames);
-  mixRearUSBAudio(start, numFrames);
-  processOutput(start, numFrames);
-}
-
 void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai == &hsai_BlockA1) {
-    analyzeFrontUsbBlock(0);
+    LinkSync::onFrontUsbBlockReceived(0U);
   }
   if (hsai == &hsai_BlockA4) {
-    ++g_debug_dma_half_callbacks;
-    handleAudioBlock(0, AudioConfig::DMABufferSize / 2);
+    AudioPipeline::onMainAdcHalfComplete();
   }
 }
 
 void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai == &hsai_BlockA1) {
-    analyzeFrontUsbBlock(AudioConfig::DMABufferSize / 2);
+    LinkSync::onFrontUsbBlockReceived(AudioConfig::DMABufferSize / 2U);
   }
   if (hsai == &hsai_BlockA4) {
-    ++g_debug_dma_full_callbacks;
-    handleAudioBlock(AudioConfig::DMABufferSize / 2,
-                     AudioConfig::DMABufferSize);
+    AudioPipeline::onMainAdcFullComplete();
   }
 }
 

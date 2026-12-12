@@ -11,17 +11,23 @@
 #include <cmath>
 
 void AutoWah::process(float32_t *pLeft, float32_t *pRight, uint32_t numFrames) {
-  static std::array<float32_t, 48> dryL{}, dryR{};
-  for (uint32_t i = 0; i < numFrames; ++i) {
+  static std::array<float32_t, AudioConfig::FramesPerBlock> dryL{}, dryR{};
+  const uint32_t frames{
+      (numFrames <= AudioConfig::FramesPerBlock) ? numFrames
+                                                 : AudioConfig::FramesPerBlock};
+
+  for (uint32_t i = 0U; i < frames; ++i) {
     dryL[i] = pLeft[i];
     dryR[i] = pRight[i];
   }
 
   float32_t maxInThisBlock{0.0f};
-  for (uint32_t i = 0; i < numFrames; ++i) {
-    float32_t absSignal{std::abs(pLeft[i])};
-    if (absSignal > maxInThisBlock) {
-      maxInThisBlock = absSignal;
+  for (uint32_t i = 0U; i < frames; ++i) {
+    const float32_t absL{std::abs(pLeft[i])};
+    const float32_t absR{std::abs(pRight[i])};
+    const float32_t peak{(absL > absR) ? absL : absR};
+    if (peak > maxInThisBlock) {
+      maxInThisBlock = peak;
     }
   }
 
@@ -32,22 +38,24 @@ void AutoWah::process(float32_t *pLeft, float32_t *pRight, uint32_t numFrames) {
     envelope_ = 0.99f * envelope_ + 0.01f * target;
   }
 
-  if (envelope_ > 1.0f)
+  if (envelope_ > 1.0f) {
     envelope_ = 1.0f;
+  }
 
   float32_t cutoff = minHz_ * std::pow(2.0f, envelope_ * 4.0f);
-  if (cutoff > maxHz_)
+  if (cutoff > maxHz_) {
     cutoff = maxHz_;
+  }
 
   updateFilter(cutoff);
 
-  arm_biquad_cascade_df1_f32(&filterL_, pLeft, pLeft, numFrames);
-  arm_biquad_cascade_df1_f32(&filterR_, pRight, pRight, numFrames);
+  arm_biquad_cascade_df1_f32(&filterL_, pLeft, pLeft, frames);
+  arm_biquad_cascade_df1_f32(&filterR_, pRight, pRight, frames);
 
-  float32_t wetMixRate{mix_};
-  float32_t dryMixRate{1.0f - wetMixRate};
+  const float32_t wetMixRate{mix_};
+  const float32_t dryMixRate{1.0f - wetMixRate};
 
-  for (uint32_t i = 0; i < numFrames; ++i) {
+  for (uint32_t i = 0U; i < frames; ++i) {
     pLeft[i] = ((dryL[i] * dryMixRate) + (pLeft[i] * wetMixRate)) * makeUpGain_;
     pRight[i] =
         ((dryR[i] * dryMixRate) + (pRight[i] * wetMixRate)) * makeUpGain_;
@@ -67,5 +75,5 @@ void AutoWah::updateFilter(float32_t cutoffHz) {
   coeffs_[1] = (1.0f - cosW) * invA0;
   coeffs_[2] = coeffs_[0];
   coeffs_[3] = (2.0f * cosW) * invA0;
-  coeffs_[4] = (alpha - 1.0) * invA0;
+  coeffs_[4] = (alpha - 1.0f) * invA0;
 }
