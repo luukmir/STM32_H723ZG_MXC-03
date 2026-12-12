@@ -18,7 +18,6 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -27,8 +26,10 @@
 #include "display_engine.hpp"
 #include "effects_chain.hpp"
 #include "link_sync.hpp"
+#include "tusb.h"
 #include "ui_controller.hpp"
 #include "ui_input_manager.hpp"
+#include "usb_hw.h"
 
 /* USER CODE END Includes */
 
@@ -155,11 +156,14 @@ int main(void)
   MX_DMA_Init();
   MX_BDMA_Init();
   MX_TIM3_Init();
-  MX_USB_DEVICE_Init();
   MX_SAI1_Init();
   MX_SAI4_Init();
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+  USB_HW_Init();
+  if (!tusb_init()) {
+    Error_Handler();
+  }
   auto *pMonitorTx{reinterpret_cast<uint8_t *>(monitorTxBuffer.data())};
   auto *pADCRx{reinterpret_cast<uint8_t *>(ADCRxBuffer.data())};
   auto *pFrontUSBRx{reinterpret_cast<uint8_t *>(frontUSBRxBuffer.data())};
@@ -222,6 +226,7 @@ int main(void)
   LinkSync::syncInitialReadyState();
 
   while (1) {
+    tud_task();
     LinkSync::pollDisconnect();
     UiInput::processLoop();
     /* USER CODE END WHILE */
