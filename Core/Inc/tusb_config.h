@@ -1,6 +1,6 @@
 /**
  * @file tusb_config.h
- * @brief TinyUSB configuration for MXC-03 (STM32H723ZG, USB_OTG_HS embedded FS PHY).
+ * @brief TinyUSB configuration for MXC-03 (STM32H723ZG, UAC 1.0 Full-Duplex on FS PHY).
  */
 
 #ifndef TUSB_CONFIG_H_
@@ -9,6 +9,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#include "usb_descriptors.h"
 
 //--------------------------------------------------------------------
 // Common Configuration
@@ -36,13 +38,38 @@ extern "C" {
 //--------------------------------------------------------------------
 // Class Configuration
 //--------------------------------------------------------------------
-// Step 1: Minimal bring-up (Audio class will be enabled in Step 2).
-#define CFG_TUD_AUDIO             0
+#define CFG_TUD_AUDIO             1
 #define CFG_TUD_CDC               0
 #define CFG_TUD_MSC               0
 #define CFG_TUD_HID               0
 #define CFG_TUD_MIDI              0
 #define CFG_TUD_VENDOR            0
+
+//--------------------------------------------------------------------
+// Audio Class Configuration (UAC 1.0 Full-Duplex: Speaker + Mic + Feedback)
+//--------------------------------------------------------------------
+#define CFG_TUD_AUDIO_CTRL_BUF_SZ                       64
+
+// Speaker (OUT) + Explicit Feedback (IN)
+#define CFG_TUD_AUDIO_ENABLE_EP_OUT                     1
+#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP                1
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX \
+  TUD_AUDIO_EP_SIZE(false, MXC_USB_AUDIO_SAMPLE_RATE, \
+                    MXC_USB_AUDIO_BYTES_PER_SAMPLE_RX, \
+                    MXC_USB_AUDIO_N_CHANNELS_RX)
+// At least 4x max packet size for FIFO-based feedback / jitter absorption (784 B).
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ           (4 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX)
+
+// Microphone (IN) with Flow Control
+#define CFG_TUD_AUDIO_ENABLE_EP_IN                      1
+#define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL                1
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX \
+  TUD_AUDIO_EP_SIZE(false, MXC_USB_AUDIO_SAMPLE_RATE, \
+                    MXC_USB_AUDIO_BYTES_PER_SAMPLE_TX, \
+                    MXC_USB_AUDIO_N_CHANNELS_TX)
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ            (4 * CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX)
+
+#define CFG_TUD_AUDIO_ENABLE_INTERRUPT_EP               0
 
 #ifdef __cplusplus
 }
